@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ovd-cascade"
+version = "0.1.0"
+description = "Proposal-conditioned multi-model detection cascade: Falcon proposals + OWLv2/DINOv2/FLAME rescoring + meta-reranking."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pillow",
+    "pycocotools",
+    "scikit-learn",
+    "torch",
+    "torchvision",
+]
+
+[project.optional-dependencies]
+extract = ["datasets", "timm"]
+dev = ["pytest"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ovd_cascade"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

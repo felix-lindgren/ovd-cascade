@@ -1,0 +1,106 @@
+"""Lightweight meta-rerankers (LogReg and GBDT) over union-pool signals and FLAME margins."""
+
+from __future__ import annotations
+
+import numpy as np
+import torch
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+
+from .boxes import label_candidates
+
+
+def build_meta_base_features(rec: dict, union_key: str = "union") -> np.ndarray:
+    """9 score/agreement/geometry features for every candidate in ``rec[union_key]``:
+    ``[has_f, has_o, has_f*has_o, f_rank, o_zs, logits_c, obj, f_piou, log_rel_area]``.
+    """
+    u = rec[union_key]
+    if len(u["boxes"]) == 0:
+        return np.zeros((0, 9), dtype=np.float32)
+    W, H = rec["size"]
+    wh = (u["boxes"][:, 2:] - u["boxes"][:, :2]).clamp_min(1.0)
+    area_log = torch.log(wh[:, 0] * wh[:, 1] / float(W * H))
+    return torch.stack(
+        [
+            u["has_f"],
+            u["has_o"],
+            u["has_f"] * u["has_o"],
+            u["f_rank"],
+            u["o_zs"],
+            u["logits_c"],
+            u["obj"],
+            u["f_piou"],
+            area_log,
+        ],
+        dim=-1,
+    ).numpy().astype(np.float32)
+
+
+def build_meta_full_features(
+    rec: dict,
+    flame_od_margin: torch.Tensor | np.ndarray,
+    flame_dino_margin: torch.Tensor | np.ndarray,
+    union_key: str = "union",
+) -> np.ndarray:
+    """Base 9 features plus ``[flame_od_margin, flame_dino_margin]`` (11 features total)."""
+    xb = build_meta_base_features(rec, union_key=union_key)
+    if len(xb) == 0:
+        return np.zeros((0, 11), dtype=np.float32)
+    od = flame_od_margin.numpy() if isinstance(flame_od_margin, torch.Tensor) else np.asarray(flame_od_margin)
+    di = flame_dino_margin.numpy() if isinstance(flame_dino_margin, torch.Tensor) else np.asarray(flame_dino_margin)
+    return np.concatenate([xb, od.astype(np.float32)[:, None], di.astype(np.float32)[:, None]], axis=1)
+
+
+def fit_predict_meta(
+    train_ids: list[int],
+    val_ids: list[int],
+    records: dict[int, dict],
+    gt_by_img: dict[int, list],
+    feature_fn,
+    *,
+    model_type: str = "logreg",
+    union_key: str = "union",
+    seed: int = 0,
+) -> dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Fit a balanced ``logreg`` or ``gbdt`` meta-reranker on ``train_ids`` and score ``val_ids``."""
+    X_tr = np.concatenate([feature_fn(i) for i in train_ids], axis=0)
+    y_tr = np.concatenate(
+        [
+            label_candidates(records[i][union_key]["boxes"], records[i][union_key]["labels"], gt_by_img[i]).numpy()
+            for i in train_ids
+        ],
+        axis=0,
+    )
+    out: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    if model_type == "gbdt":
+        clf = HistGradientBoostingClassifier(
+            max_depth=4,
+            max_iter=150,
+            learning_rate=0.05,
+            l2_regularization=1.0,
+            class_weight="balanced",
+            random_state=seed,
+        )
+        clf.fit(X_tr, y_tr)
+        for i in val_ids:
+            u = records[i][union_key]
+            xv = feature_fn(i)
+            prob = torch.from_numpy(clf.predict_proba(xv)[:, 1].astype(np.float32)) if len(xv) else torch.zeros((0,))
+            out[i] = (u["boxes"], prob, u["labels"])
+    elif model_type == "logreg":
+        scaler = StandardScaler().fit(X_tr)
+        clf = LogisticRegression(C=0.5, max_iter=500, class_weight="balanced")
+        clf.fit(scaler.transform(X_tr), y_tr)
+        for i in val_ids:
+            u = records[i][union_key]
+            xv = feature_fn(i)
+            prob = (
+                torch.from_numpy(clf.predict_proba(scaler.transform(xv))[:, 1].astype(np.float32))
+                if len(xv)
+                else torch.zeros((0,))
+            )
+            out[i] = (u["boxes"], prob, u["labels"])
+    else:
+        raise ValueError(f"Unknown model_type: {model_type!r}")
+    return out
