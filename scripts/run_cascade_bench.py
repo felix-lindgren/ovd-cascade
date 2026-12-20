@@ -27,8 +27,13 @@ from torchvision.ops import box_iou
 from ovd_cascade.boxes import build_union_pool, wbf_per_class, xywh_to_xyxy
 from ovd_cascade.eval import evaluate_coco, make_dets
 from ovd_cascade.features import extract_dataset_features
-from ovd_cascade.flame_score import fit_and_score_flame
+from ovd_cascade.flame_score import fit_and_score_flame, nested_oof_flame
 from ovd_cascade.meta import build_meta_base_features, build_meta_full_features, fit_predict_meta
+
+
+def _load_rgb(path: Path) -> Image.Image:
+    with Image.open(path) as im:
+        return im.convert("RGB")
 
 
 def load_falcon_dets(path: Path, wanted: set[int]) -> dict[int, list]:
@@ -70,7 +75,7 @@ def extract_from_coco(args) -> dict:
 
     falcon_by_img = load_falcon_dets(args.falcon_dets, wanted)
     images = [
-        (int(im["id"]), lambda p=(args.image_root / im["file_name"]): Image.open(p))
+        (int(im["id"]), lambda p=(args.image_root / im["file_name"]): _load_rgb(p))
         for im in images_meta
     ]
     records = extract_dataset_features(
@@ -94,7 +99,14 @@ def extract_from_coco(args) -> dict:
     return payload
 
 
-def run_benchmark(payload: dict, *, device: str = "cuda", out_path: Path | None = None, n_folds: int = 5) -> list[dict]:
+def run_benchmark(
+    payload: dict,
+    *,
+    device: str = "cuda",
+    out_path: Path | None = None,
+    n_folds: int = 5,
+    inner_folds: int = 4,
+) -> list[dict]:
     class_names = payload["class_names"]
     image_ids = payload["image_ids"]
     coco_gt = payload["coco_gt"]
@@ -195,18 +207,46 @@ def run_benchmark(payload: dict, *, device: str = "cuda", out_path: Path | None 
     results.append(evaluate_coco(coco_gt, make_dets(wbf_fl), gt_by_img, "WBF (FLAME-Falcon + FLAME-OWL)"))
 
     base_fn = lambda i: build_meta_base_features(records[i])
-    full_fn = lambda i: build_meta_full_features(records[i], mg_uni_od[i], mg_uni_d[i])
-    for label, xfn, mtype in [
-        ("Meta-LogReg (no FLAME)", base_fn, "logreg"),
-        ("Meta-GBDT (no FLAME)", base_fn, "gbdt"),
-        ("Meta-LogReg (+FLAME O+D, D)", full_fn, "logreg"),
-        ("Meta-GBDT (+FLAME O+D, D)", full_fn, "gbdt"),
+    for label, mtype in [
+        ("Meta-LogReg (no FLAME)", "logreg"),
+        ("Meta-GBDT (no FLAME)", "gbdt"),
     ]:
         out = {}
         for k in range(n_folds):
             va = folds[k]
             tr = [i for j in range(n_folds) if j != k for i in folds[j]]
-            out.update(fit_predict_meta(tr, va, records, gt_by_img, xfn, model_type=mtype))
+            out.update(fit_predict_meta(tr, va, records, gt_by_img, base_fn, model_type=mtype))
+        results.append(evaluate_coco(coco_gt, make_dets(out), gt_by_img, label))
+
+    # Leak-free nested CV: for each outer fold, compute internal OOF FLAME margins on `tr`
+    # strictly without seeing `va`, and score `va` with SVMs fitted on `tr`.
+    fold_nested: list[tuple[dict, dict, dict, dict]] = []
+    for k in range(n_folds):
+        va = folds[k]
+        tr = [i for j in range(n_folds) if j != k for i in folds[j]]
+        m_od, h_od = nested_oof_flame(
+            tr, va, records, gt_by_img, "union", "owl+dino", num_classes,
+            inner_folds=inner_folds, seed=k * 100, device=device,
+        )
+        m_d, h_d = nested_oof_flame(
+            tr, va, records, gt_by_img, "union", "dino", num_classes,
+            inner_folds=inner_folds, seed=k * 100 + 50, device=device,
+        )
+        fold_nested.append((m_od, h_od, m_d, h_d))
+
+    for label, mtype in [
+        ("Meta-LogReg (+FLAME O+D, D)", "logreg"),
+        ("Meta-GBDT (+FLAME O+D, D)", "gbdt"),
+    ]:
+        out = {}
+        for k in range(n_folds):
+            va = folds[k]
+            tr = [i for j in range(n_folds) if j != k for i in folds[j]]
+            m_od, h_od, m_d, h_d = fold_nested[k]
+            full_fn = lambda i, m_od=m_od, h_od=h_od, m_d=m_d, h_d=h_d: build_meta_full_features(
+                records[i], m_od[i], m_d[i], has_svm_od=h_od[i], has_svm_dino=h_d[i]
+            )
+            out.update(fit_predict_meta(tr, va, records, gt_by_img, full_fn, model_type=mtype))
         results.append(evaluate_coco(coco_gt, make_dets(out), gt_by_img, label))
 
     print("\n" + "=" * 96)
@@ -237,6 +277,7 @@ def main():
     ap.add_argument("--dino-long-side", type=int, default=560)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--folds", type=int, default=5)
+    ap.add_argument("--inner-folds", type=int, default=4)
     args = ap.parse_args()
 
     if args.eval_only or args.cache.exists():
@@ -245,7 +286,7 @@ def main():
         if not (args.ann_file and args.image_root and args.falcon_dets):
             raise SystemExit("Extraction requires --ann-file, --image-root, and --falcon-dets")
         payload = extract_from_coco(args)
-    run_benchmark(payload, device=args.device, out_path=args.out, n_folds=args.folds)
+    run_benchmark(payload, device=args.device, out_path=args.out, n_folds=args.folds, inner_folds=args.inner_folds)
 
 
 if __name__ == "__main__":

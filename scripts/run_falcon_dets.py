@@ -19,6 +19,11 @@ from PIL import Image
 from ovd_cascade.falcon import run_falcon_detections
 
 
+def _load_rgb(path: Path) -> Image.Image:
+    with Image.open(path) as im:
+        return im.convert("RGB")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ann-file", type=Path, required=True)
@@ -43,7 +48,7 @@ def main():
 
     images_meta = [im for im in ann["images"] if int(im["id"]) in wanted]
     images = [
-        (int(im["id"]), lambda p=(args.image_root / im["file_name"]): Image.open(p))
+        (int(im["id"]), lambda p=(args.image_root / im["file_name"]): _load_rgb(p))
         for im in images_meta
     ]
     result = run_falcon_detections(

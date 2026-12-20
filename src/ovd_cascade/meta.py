@@ -12,12 +12,12 @@ from .boxes import label_candidates
 
 
 def build_meta_base_features(rec: dict, union_key: str = "union") -> np.ndarray:
-    """9 score/agreement/geometry features for every candidate in ``rec[union_key]``:
-    ``[has_f, has_o, has_f*has_o, f_rank, o_zs, logits_c, obj, f_piou, log_rel_area]``.
+    """10 score/agreement/geometry features for every candidate in ``rec[union_key]``:
+    ``[has_f, has_o, has_f*has_o, f_rank, o_zs, logits_c, obj, pair_iou, owl_patch_iou, log_rel_area]``.
     """
     u = rec[union_key]
     if len(u["boxes"]) == 0:
-        return np.zeros((0, 9), dtype=np.float32)
+        return np.zeros((0, 10), dtype=np.float32)
     W, H = rec["size"]
     wh = (u["boxes"][:, 2:] - u["boxes"][:, :2]).clamp_min(1.0)
     area_log = torch.log(wh[:, 0] * wh[:, 1] / float(W * H))
@@ -30,26 +30,37 @@ def build_meta_base_features(rec: dict, union_key: str = "union") -> np.ndarray:
             u["o_zs"],
             u["logits_c"],
             u["obj"],
-            u["f_piou"],
+            u["pair_iou"],
+            u["owl_patch_iou"],
             area_log,
         ],
         dim=-1,
     ).numpy().astype(np.float32)
 
 
+def _to_f32_1d(arr: torch.Tensor | np.ndarray) -> np.ndarray:
+    out = arr.detach().cpu().numpy() if isinstance(arr, torch.Tensor) else np.asarray(arr)
+    return out.astype(np.float32, copy=False)
+
+
 def build_meta_full_features(
     rec: dict,
     flame_od_margin: torch.Tensor | np.ndarray,
     flame_dino_margin: torch.Tensor | np.ndarray,
+    *,
+    has_svm_od: torch.Tensor | np.ndarray | None = None,
+    has_svm_dino: torch.Tensor | np.ndarray | None = None,
     union_key: str = "union",
 ) -> np.ndarray:
-    """Base 9 features plus ``[flame_od_margin, flame_dino_margin]`` (11 features total)."""
+    """Base 10 features plus ``[flame_od_margin, flame_dino_margin, has_svm_od, has_svm_dino]`` (14 total)."""
     xb = build_meta_base_features(rec, union_key=union_key)
     if len(xb) == 0:
-        return np.zeros((0, 11), dtype=np.float32)
-    od = flame_od_margin.numpy() if isinstance(flame_od_margin, torch.Tensor) else np.asarray(flame_od_margin)
-    di = flame_dino_margin.numpy() if isinstance(flame_dino_margin, torch.Tensor) else np.asarray(flame_dino_margin)
-    return np.concatenate([xb, od.astype(np.float32)[:, None], di.astype(np.float32)[:, None]], axis=1)
+        return np.zeros((0, 14), dtype=np.float32)
+    od = _to_f32_1d(flame_od_margin)
+    di = _to_f32_1d(flame_dino_margin)
+    h_od = _to_f32_1d(has_svm_od) if has_svm_od is not None else np.ones_like(od, dtype=np.float32)
+    h_di = _to_f32_1d(has_svm_dino) if has_svm_dino is not None else np.ones_like(di, dtype=np.float32)
+    return np.concatenate([xb, od[:, None], di[:, None], h_od[:, None], h_di[:, None]], axis=1)
 
 
 def fit_predict_meta(
