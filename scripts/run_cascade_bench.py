@@ -24,11 +24,18 @@ import torch
 from PIL import Image
 from torchvision.ops import box_iou
 
-from ovd_cascade.boxes import build_union_pool, wbf_per_class, xywh_to_xyxy
+from ovd_cascade.boxes import build_union_pool, semantic_ios_suppress, wbf_per_class, xywh_to_xyxy
 from ovd_cascade.eval import evaluate_coco, make_dets
 from ovd_cascade.features import extract_dataset_features
-from ovd_cascade.flame_score import fit_and_score_flame, nested_oof_flame
-from ovd_cascade.meta import build_meta_base_features, build_meta_full_features, fit_predict_meta
+from ovd_cascade.flame_score import build_feature_block, fit_and_score_flame, nested_oof_flame
+from ovd_cascade.meta import (
+    build_meta_base_features,
+    build_meta_flame_proto_features,
+    build_meta_full_features,
+    build_meta_proto_features,
+    fit_predict_meta,
+)
+from ovd_cascade.proto_score import combine_flame_with_proto_fallback, nested_oof_proto_neg
 
 
 def _load_rgb(path: Path) -> Image.Image:
@@ -106,6 +113,7 @@ def run_benchmark(
     out_path: Path | None = None,
     n_folds: int = 5,
     inner_folds: int = 4,
+    neg_agg: str = "max",
 ) -> list[dict]:
     class_names = payload["class_names"]
     image_ids = payload["image_ids"]
@@ -175,16 +183,29 @@ def run_benchmark(
     uni_zs = {i: (records[i]["union"]["boxes"], records[i]["union"]["owl_zs"], records[i]["union"]["labels"]) for i in image_ids}
     results.append(evaluate_coco(coco_gt, make_dets(uni_zs), gt_by_img, "Union rescored by OWL patch (0-shot)"))
 
+    dino_cache = {i: build_feature_block(records[i]["union"], "dino") for i in image_ids}
+    od_cache = {i: build_feature_block(records[i]["union"], "owl+dino") for i in image_ids}
+    uni_zs_ios = {
+        i: semantic_ios_suppress(*uni_zs[i], dino_cache[i], use_semantic=True, power=0.5)
+        for i in image_ids
+    }
+    results.append(evaluate_coco(coco_gt, make_dets(uni_zs_ios), gt_by_img, "Union 0-shot + Sem-IoS (0.5)"))
+
     rng = np.random.default_rng(0)
     perm = rng.permutation(image_ids).tolist()
     folds = [perm[k::n_folds] for k in range(n_folds)]
 
     def run_cv_flame(label: str, source_key: str, feat_mode: str, score_mode: str = "logit_add", alpha: float = 8.0):
-        oof_m = {}
+        oof_m, oof_h = {}, {}
         for k in range(n_folds):
             va = folds[k]
             tr = [i for j in range(n_folds) if j != k for i in folds[j]]
-            oof_m.update(fit_and_score_flame(tr, va, records, gt_by_img, source_key, feat_mode, num_classes, device=device))
+            m_k, h_k = fit_and_score_flame(
+                tr, va, records, gt_by_img, source_key, feat_mode, num_classes,
+                device=device, return_has_svm=True,
+            )
+            oof_m.update(m_k)
+            oof_h.update(h_k)
         out = {}
         for i in image_ids:
             p = records[i][source_key]
@@ -192,13 +213,19 @@ def run_benchmark(
             sc = mg.sigmoid() if score_mode == "margin_only" else (p["logits_c"] + alpha * mg).sigmoid() * p["obj"].sigmoid()
             out[i] = (p["boxes"], sc, p["labels"])
         results.append(evaluate_coco(coco_gt, make_dets(out), gt_by_img, label))
-        return oof_m, out
+        return oof_m, oof_h, out
 
-    _, out_owl_fl = run_cv_flame(f"FLAME on OWLv2 (OWL+DINO, {n_folds}-fold)", "owl", "owl+dino")
+    _, _, out_owl_fl = run_cv_flame(f"FLAME on OWLv2 (OWL+DINO, {n_folds}-fold)", "owl", "owl+dino")
     run_cv_flame(f"FLAME on Falcon (DINO only, {n_folds}-fold)", "falcon", "dino", "margin_only")
-    _, out_fal_fl = run_cv_flame(f"FLAME on Falcon (OWL+DINO, {n_folds}-fold)", "falcon", "owl+dino")
-    mg_uni_d, _ = run_cv_flame(f"FLAME on Union (DINO only, {n_folds}-fold)", "union", "dino", "margin_only")
-    mg_uni_od, _ = run_cv_flame(f"FLAME on Union (OWL+DINO, {n_folds}-fold)", "union", "owl+dino")
+    _, _, out_fal_fl = run_cv_flame(f"FLAME on Falcon (OWL+DINO, {n_folds}-fold)", "falcon", "owl+dino")
+    mg_uni_d, _, _ = run_cv_flame(f"FLAME on Union (DINO only, {n_folds}-fold)", "union", "dino", "margin_only")
+    mg_uni_od, hs_uni_od, out_uni_od = run_cv_flame(f"FLAME on Union (OWL+DINO, {n_folds}-fold)", "union", "owl+dino")
+
+    out_uni_od_ios = {
+        i: semantic_ios_suppress(*out_uni_od[i], dino_cache[i], use_semantic=True, power=0.5)
+        for i in image_ids
+    }
+    results.append(evaluate_coco(coco_gt, make_dets(out_uni_od_ios), gt_by_img, "FLAME-Union (O+D) + Sem-IoS (0.5)"))
 
     wbf_fl = {
         i: wbf_per_class(out_fal_fl[i][0], out_fal_fl[i][1], out_fal_fl[i][2], out_owl_fl[i][0], out_owl_fl[i][1], out_owl_fl[i][2])
@@ -218,9 +245,11 @@ def run_benchmark(
             out.update(fit_predict_meta(tr, va, records, gt_by_img, base_fn, model_type=mtype))
         results.append(evaluate_coco(coco_gt, make_dets(out), gt_by_img, label))
 
-    # Leak-free nested CV: for each outer fold, compute internal OOF FLAME margins on `tr`
-    # strictly without seeing `va`, and score `va` with SVMs fitted on `tr`.
+    # Leak-free nested CV: for each outer fold, compute internal OOF FLAME & Proto-Neg on `tr`
+    # strictly without seeing `va`, and score `va` from models fitted on `tr`.
     fold_nested: list[tuple[dict, dict, dict, dict]] = []
+    fold_proto: list[tuple[dict, dict, dict, dict, dict, dict]] = []
+    oof_proto_mrg_od: dict[int, torch.Tensor] = {}
     for k in range(n_folds):
         va = folds[k]
         tr = [i for j in range(n_folds) if j != k for i in folds[j]]
@@ -233,6 +262,44 @@ def run_benchmark(
             inner_folds=inner_folds, seed=k * 100 + 50, device=device,
         )
         fold_nested.append((m_od, h_od, m_d, h_d))
+
+        pd_od, pm_od, ph_od = nested_oof_proto_neg(
+            tr, va, records, gt_by_img, "union", "owl+dino", num_classes,
+            inner_folds=inner_folds, seed=k * 100, neg_agg=neg_agg, feat_cache=od_cache,
+        )
+        pd_d, pm_d, ph_d = nested_oof_proto_neg(
+            tr, va, records, gt_by_img, "union", "dino", num_classes,
+            inner_folds=inner_folds, seed=k * 100 + 50, neg_agg=neg_agg, feat_cache=dino_cache,
+        )
+        fold_proto.append((pd_od, pm_od, ph_od, pd_d, pm_d, ph_d))
+        for i in va:
+            oof_proto_mrg_od[i] = pm_od[i]
+
+    fb_mrg = combine_flame_with_proto_fallback(mg_uni_od, hs_uni_od, oof_proto_mrg_od)
+    out_fb = {
+        i: (
+            records[i]["union"]["boxes"],
+            (records[i]["union"]["logits_c"] + 8.0 * fb_mrg[i]).sigmoid() * records[i]["union"]["obj"].sigmoid(),
+            records[i]["union"]["labels"],
+        )
+        for i in image_ids
+    }
+    results.append(evaluate_coco(coco_gt, make_dets(out_fb), gt_by_img, "FLAME + Proto fallback (O+D)"))
+
+    for label, mtype in [
+        ("Meta-LogReg (+Proto only, 0-SVM)", "logreg"),
+        ("Meta-GBDT (+Proto only, 0-SVM)", "gbdt"),
+    ]:
+        out = {}
+        for k in range(n_folds):
+            va = folds[k]
+            tr = [i for j in range(n_folds) if j != k for i in folds[j]]
+            pd_od, pm_od, ph_od, pd_d, pm_d, _ = fold_proto[k]
+            proto_fn = lambda i, pd_od=pd_od, pm_od=pm_od, pd_d=pd_d, pm_d=pm_d, ph_od=ph_od: build_meta_proto_features(
+                records[i], pd_od[i], pm_od[i], pd_d[i], pm_d[i], has_proto=ph_od[i]
+            )
+            out.update(fit_predict_meta(tr, va, records, gt_by_img, proto_fn, model_type=mtype))
+        results.append(evaluate_coco(coco_gt, make_dets(out), gt_by_img, label))
 
     for label, mtype in [
         ("Meta-LogReg (+FLAME O+D, D)", "logreg"),
@@ -247,6 +314,23 @@ def run_benchmark(
                 records[i], m_od[i], m_d[i], has_svm_od=h_od[i], has_svm_dino=h_d[i]
             )
             out.update(fit_predict_meta(tr, va, records, gt_by_img, full_fn, model_type=mtype))
+        results.append(evaluate_coco(coco_gt, make_dets(out), gt_by_img, label))
+
+    for label, mtype in [
+        ("Meta-LogReg (+FLAME +Proto)", "logreg"),
+        ("Meta-GBDT (+FLAME +Proto)", "gbdt"),
+    ]:
+        out = {}
+        for k in range(n_folds):
+            va = folds[k]
+            tr = [i for j in range(n_folds) if j != k for i in folds[j]]
+            m_od, h_od, m_d, h_d = fold_nested[k]
+            pd_od, pm_od, ph_od, pd_d, pm_d, _ = fold_proto[k]
+            fp_fn = lambda i, m_od=m_od, h_od=h_od, m_d=m_d, h_d=h_d, pd_od=pd_od, pm_od=pm_od, pd_d=pd_d, pm_d=pm_d, ph_od=ph_od: build_meta_flame_proto_features(
+                records[i], m_od[i], m_d[i], pd_od[i], pm_od[i], pd_d[i], pm_d[i],
+                has_svm_od=h_od[i], has_svm_dino=h_d[i], has_proto=ph_od[i],
+            )
+            out.update(fit_predict_meta(tr, va, records, gt_by_img, fp_fn, model_type=mtype))
         results.append(evaluate_coco(coco_gt, make_dets(out), gt_by_img, label))
 
     print("\n" + "=" * 96)
@@ -278,6 +362,7 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--inner-folds", type=int, default=4)
+    ap.add_argument("--neg-agg", choices=["max", "top5"], default="max")
     args = ap.parse_args()
 
     if args.eval_only or args.cache.exists():
@@ -286,7 +371,10 @@ def main():
         if not (args.ann_file and args.image_root and args.falcon_dets):
             raise SystemExit("Extraction requires --ann-file, --image-root, and --falcon-dets")
         payload = extract_from_coco(args)
-    run_benchmark(payload, device=args.device, out_path=args.out, n_folds=args.folds, inner_folds=args.inner_folds)
+    run_benchmark(
+        payload, device=args.device, out_path=args.out,
+        n_folds=args.folds, inner_folds=args.inner_folds, neg_agg=args.neg_agg,
+    )
 
 
 if __name__ == "__main__":

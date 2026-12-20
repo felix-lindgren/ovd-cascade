@@ -5,20 +5,21 @@ Proposal-conditioned multi-model detection cascade that decouples **localization
 Instead of plain box fusion (`WBF`/`NMS`) — which fails catastrophically when Falcon emits `1/rank` scores — `ovd-cascade`:
 1. Builds a class-wise **union pool** (`Falcon ∪ OWLv2`, IoU ≥ 0.55).
 2. Matches **every** Falcon proposal to its best-IoU OWLv2 patch over *all* patches (not just top-k) and extracts **DINOv2-large 2×2 RoIAlign** features for both OWLv2 and Falcon boxes in a single pass.
-3. Scores the union pool with **zero-shot OWL-patch rescoring**, **FLAME RBF-SVMs** (`owl+dino` and `dino`-only), or a **Meta-LogReg / Meta-GBDT** reranker over agreement flags, scores, patch IoU, box area, and FLAME margins.
+3. Scores the union pool with **zero-shot OWL-patch rescoring**, **FLAME RBF-SVMs** (`owl+dino` and `dino`-only), **training-free instance-balanced prototypes + hard-negative decay** (`proto_score.py`, works from 1-shot and as a zero-SVM fast mode), **Semantic-IoS duplicate suppression** (`semantic_ios_suppress` for 0-shot / standalone FLAME), or a **Meta-LogReg / Meta-GBDT** reranker over agreement flags, scores, `pair_iou`, `owl_patch_iou`, box area, and nested-CV FLAME / Proto margins.
 
-## Verified Results (2026-12-20, RTX 5070 Ti)
+## Verified Results (2026-12-20, RTX 5070 Ti, leak-free nested 5-fold CV)
 
-5-fold image-grouped CV (pooled out-of-fold) across 3 distinct modalities:
+5-fold image-grouped CV (pooled out-of-fold, strictly leak-free inner-CV stacking) across 3 distinct modalities:
 
-| Dataset (Modality) | Oracle R@0.5 (Fal / OWL / Union) | OWLv2-L 0-shot | WBF raw | WBF rescored (0-shot) | FLAME-OWL (O+D) | Best Union + Meta | Gain vs FLAME-OWL |
+| Dataset (Modality) | Oracle R@0.5 (Fal / OWL / Union) | OWLv2-L 0-shot | WBF rescored (0-shot) | FLAME-OWL (O+D) | Meta (+Proto, 0-SVM) | Best Union + Meta | Gain vs FLAME-OWL |
 |---|---|---|---|---|---|---|---|
-| **DIOR200** (aerial RGB, 20 cls) | 0.548 / 0.556 / **0.723** | 0.114 / 0.299 F1 | 0.123 / 0.270 | **0.137 / 0.305** | 0.192 / 0.500 | **0.259 / 0.651** (FL-U / LogReg) | **+0.067 mAP / +0.151 F1** |
-| **FLIR200** (thermal IR, 4 cls) | 0.851 / 0.925 / **0.950** | 0.347 / 0.539 F1 | 0.287 / 0.727 | **0.361 / 0.623** | 0.373 / 0.718 | **0.413 / 0.829** (GBDT) | **+0.040 mAP / +0.111 F1** |
-| **COCO100** (natural RGB, 80 cls) | 0.746 / 0.908 / **0.937** | 0.531 / 0.552 F1 | 0.446 / 0.441 | **0.549 / 0.575** | 0.519 / 0.567 | **0.568 / 0.666** (LogReg; GBDT **0.688 F1**) | **+0.049 mAP / +0.099–0.121 F1** |
+| **DIOR200** (aerial RGB, 20 cls) | 0.548 / 0.556 / **0.723** | 0.114 / 0.299 F1 | **0.137 / 0.305** | 0.192 / 0.500 | **0.272 / 0.665** (GBDT) | **0.274 / 0.689** (LR +FL+Pr; GBDT **0.691 F1**) | **+0.082 mAP / +0.191 F1** |
+| **FLIR200** (thermal IR, 4 cls) | 0.851 / 0.925 / **0.950** | 0.347 / 0.539 F1 | **0.361 / 0.623** | 0.373 / 0.718 | **0.398 / 0.827** (GBDT) | **0.425 / 0.836** (GBDT +FL) | **+0.052 mAP / +0.118 F1** |
+| **COCO100** (natural RGB, 80 cls) | 0.746 / 0.908 / **0.937** | 0.531 / 0.552 F1 | **0.549 / 0.575** | 0.519 / 0.567 | **0.552 / 0.649** (LR) | **0.558 / 0.693** (LR +FL+Pr; +NMS **0.701 F1**) | **+0.039 mAP / +0.126–0.134 F1** |
 
 - **Never run raw WBF with Falcon:** its `1/rank` scores broke mAP on both FLIR (`0.347 → 0.287`) and COCO (`0.531 → 0.446`).
-- **Low-shot scaling (DIOR200, 3 seeds):** `FLAME-Union (O+D)` beats `FLAME-OWL (O+D)` immediately at 5 shots (`+0.018` → `+0.028` @10 → `+0.037` @20 → `+0.049` @40 → `+0.062` @160-shot fold-avg). `Meta-GBDT (+FLAME O+D, D)` wins at ≥40 shots (`0.566` F1 @40-shot, `0.697` F1 @160-shot fold-avg).
+- **Semantic-IoS suppression (`semantic_ios_suppress`, `power=0.5`):** boosts F1 on uncalibrated 0-shot and standalone FLAME heads (`+2.8` to `+5.2` pts F1 across DIOR/FLIR/COCO without hurting mAP, beating plain IoS 6/6 times). Do **not** post-multiply calibrated Meta-LogReg/GBDT probabilities (use light `nms_0.55` or none on Meta outputs).
+- **Instance-balanced Proto-Neg (`proto_score.py`):** works from 1 positive box (`FLAME + Proto` fallback beats `FLAME-Union` at every DIOR shot `5→40`); as a zero-SVM meta mode (`Meta-GBDT +Proto`), reaches `0.272` DIOR / `0.398` FLIR / `0.552` COCO without fitting any SVMs; combined `+FLAME +Proto` wins DIOR 20/40-shot (`0.226` / `0.244` mAP), DIOR 5-fold (`0.274`), and sparse 80-class COCO100 (`0.558`).
 
 ## Runtime (RTX 5070 Ti)
 - **Falcon-600M** (`paged`, `compile=True`, `cudagraph=True`, `prefix_sharing=True`, `max_new_tokens=256`):

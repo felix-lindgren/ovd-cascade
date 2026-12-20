@@ -63,6 +63,68 @@ def build_meta_full_features(
     return np.concatenate([xb, od[:, None], di[:, None], h_od[:, None], h_di[:, None]], axis=1)
 
 
+def _pack_proto_cols(
+    proto_od_decay: torch.Tensor | np.ndarray,
+    proto_od_margin: torch.Tensor | np.ndarray,
+    proto_dino_decay: torch.Tensor | np.ndarray,
+    proto_dino_margin: torch.Tensor | np.ndarray,
+    has_proto: torch.Tensor | np.ndarray | None = None,
+) -> np.ndarray:
+    pd_od = _to_f32_1d(proto_od_decay)
+    pm_od = _to_f32_1d(proto_od_margin)
+    pd_di = _to_f32_1d(proto_dino_decay)
+    pm_di = _to_f32_1d(proto_dino_margin)
+    hp = _to_f32_1d(has_proto) if has_proto is not None else np.ones_like(pd_od, dtype=np.float32)
+    return np.stack([pd_od, pm_od, pd_di, pm_di, hp], axis=1).astype(np.float32)
+
+
+def build_meta_proto_features(
+    rec: dict,
+    proto_od_decay: torch.Tensor | np.ndarray,
+    proto_od_margin: torch.Tensor | np.ndarray,
+    proto_dino_decay: torch.Tensor | np.ndarray,
+    proto_dino_margin: torch.Tensor | np.ndarray,
+    *,
+    has_proto: torch.Tensor | np.ndarray | None = None,
+    union_key: str = "union",
+) -> np.ndarray:
+    """Zero-SVM meta features: base 10 + 5 prototype/hard-negative features (15 total)."""
+    xb = build_meta_base_features(rec, union_key=union_key)
+    if len(xb) == 0:
+        return np.zeros((0, 15), dtype=np.float32)
+    extra = _pack_proto_cols(proto_od_decay, proto_od_margin, proto_dino_decay, proto_dino_margin, has_proto)
+    return np.concatenate([xb, extra], axis=1)
+
+
+def build_meta_flame_proto_features(
+    rec: dict,
+    flame_od_margin: torch.Tensor | np.ndarray,
+    flame_dino_margin: torch.Tensor | np.ndarray,
+    proto_od_decay: torch.Tensor | np.ndarray,
+    proto_od_margin: torch.Tensor | np.ndarray,
+    proto_dino_decay: torch.Tensor | np.ndarray,
+    proto_dino_margin: torch.Tensor | np.ndarray,
+    *,
+    has_svm_od: torch.Tensor | np.ndarray | None = None,
+    has_svm_dino: torch.Tensor | np.ndarray | None = None,
+    has_proto: torch.Tensor | np.ndarray | None = None,
+    union_key: str = "union",
+) -> np.ndarray:
+    """Full 14 FLAME features + 5 prototype/hard-negative features (19 total)."""
+    xf = build_meta_full_features(
+        rec,
+        flame_od_margin,
+        flame_dino_margin,
+        has_svm_od=has_svm_od,
+        has_svm_dino=has_svm_dino,
+        union_key=union_key,
+    )
+    if len(xf) == 0:
+        return np.zeros((0, 19), dtype=np.float32)
+    extra = _pack_proto_cols(proto_od_decay, proto_od_margin, proto_dino_decay, proto_dino_margin, has_proto)
+    return np.concatenate([xf, extra], axis=1)
+
+
 def fit_predict_meta(
     train_ids: list[int],
     val_ids: list[int],

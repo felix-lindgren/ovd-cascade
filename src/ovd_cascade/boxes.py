@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torchvision.ops import box_iou
 
 
@@ -216,3 +217,75 @@ def label_candidates(
     same_cls = labels[:, None] == gt_cats[None, :]
     y[ious.masked_fill(~same_cls, -1.0).max(dim=1).values >= iou_thr] = 1.0
     return y
+
+
+def box_ios_matrix(boxes: torch.Tensor) -> torch.Tensor:
+    """Directed Intersection-over-Self matrix: ``ios[i, j] = area(b_i & b_j) / area(b_i)``."""
+    if len(boxes) == 0:
+        return torch.zeros((0, 0), dtype=boxes.dtype, device=boxes.device)
+    lt = torch.maximum(boxes[:, None, :2], boxes[None, :, :2])
+    rb = torch.minimum(boxes[:, None, 2:], boxes[None, :, 2:])
+    wh = (rb - lt).clamp_min(0.0)
+    inter = wh[:, :, 0] * wh[:, :, 1]
+    area = (
+        (boxes[:, 2] - boxes[:, 0]).clamp_min(0.0) * (boxes[:, 3] - boxes[:, 1]).clamp_min(0.0)
+    ).clamp_min(1e-6)
+    return inter / area[:, None]
+
+
+def compute_max_sem_ios(
+    boxes: torch.Tensor,
+    scores: torch.Tensor,
+    labels: torch.Tensor,
+    embeds: torch.Tensor | None = None,
+    *,
+    use_semantic: bool = True,
+) -> torch.Tensor:
+    """Per-box max same-class (semantic-weighted) IoS against higher-scoring boxes.
+
+    Within each class sorted by descending ``scores``, box ``i`` receives:
+        ``max_{j < i} IoS(i, j) * max(0, cos(e_i, e_j))`` (or plain ``IoS(i, j)`` when
+    ``use_semantic=False``).
+    """
+    n = len(boxes)
+    if n == 0:
+        return torch.zeros((0,), dtype=torch.float32, device=boxes.device)
+    if use_semantic:
+        if embeds is None:
+            raise ValueError("embeds must be provided when use_semantic=True")
+        norm_e = F.normalize(embeds.float(), dim=-1)
+    out = torch.zeros((n,), dtype=torch.float32, device=boxes.device)
+    for c in labels.unique().tolist():
+        idx = (labels == c).nonzero()[:, 0]
+        if len(idx) <= 1:
+            continue
+        order = torch.argsort(scores[idx].float(), descending=True)
+        idx = idx[order]
+        ios = torch.tril(box_ios_matrix(boxes[idx].float()), diagonal=-1)
+        if use_semantic:
+            ec = norm_e[idx]
+            ios = ios * (ec @ ec.T).clamp_min(0.0)
+        out[idx] = ios.max(dim=-1).values.clamp(0.0, 1.0)
+    return out
+
+
+def semantic_ios_suppress(
+    boxes: torch.Tensor,
+    scores: torch.Tensor,
+    labels: torch.Tensor,
+    embeds: torch.Tensor | None = None,
+    *,
+    use_semantic: bool = True,
+    power: float = 0.5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Soft duplicate suppression (adapted from ``no-time-to-train`` to bounding boxes).
+
+    Decays each box score by ``(1 - max_sem_ios) ** power`` against higher-scoring same-class
+    boxes. Recommended for uncalibrated 0-shot and standalone FLAME scores (boosts F1 without
+    hurting mAP); avoid post-multiplying calibrated meta-reranker probabilities.
+    """
+    if len(boxes) == 0:
+        return boxes, scores, labels
+    max_ios = compute_max_sem_ios(boxes, scores, labels, embeds, use_semantic=use_semantic)
+    new_scores = scores.float() * torch.pow((1.0 - max_ios).clamp_min(0.0), power)
+    return boxes, new_scores, labels
