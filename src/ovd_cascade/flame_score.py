@@ -6,14 +6,12 @@ import torch
 import torch.nn.functional as F
 
 from .boxes import label_candidates
-from .features import _ensure_owlv2_path
 
 
 def build_feature_block(rec_part: dict, mode: str, dino_w: float = 0.25) -> torch.Tensor:
     """Return L2-normalized feature matrix for ``mode`` in {'owl', 'dino', 'owl+dino'}."""
     if len(rec_part["boxes"]) == 0:
         return torch.zeros((0, 1), dtype=torch.float32)
-    _ensure_owlv2_path()
     from OWLv2torch.torch_version.flame_dino import dino_block
 
     owl_e = F.normalize(rec_part["owl_embeds"].float(), dim=-1)
@@ -44,7 +42,6 @@ def fit_and_score_flame(
     device: str = "cuda",
 ) -> dict[int, torch.Tensor]:
     """Fit per-class standardized RBF-SVMs on ``train_ids`` and return class margins on ``val_ids``."""
-    _ensure_owlv2_path()
     from OWLv2torch.torch_version.flame_svm import RBFScorer, fit_rbf
 
     per_cls_x: list[list[torch.Tensor]] = [[] for _ in range(num_classes)]

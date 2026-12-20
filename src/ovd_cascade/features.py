@@ -5,9 +5,7 @@ Falcon proposal to its best-IoU OWLv2 patch over ALL patches (not just top-k) an
 
 from __future__ import annotations
 
-import sys
 import time
-from pathlib import Path
 from typing import Callable, Iterable
 
 import torch
@@ -15,13 +13,6 @@ from PIL import Image
 from torchvision.ops import batched_nms, box_iou
 
 from .boxes import cxcywh_norm_to_xyxy
-
-
-def _ensure_owlv2_path(owlv2_repo: Path | None = None) -> None:
-    if owlv2_repo is None:
-        owlv2_repo = Path(__file__).resolve().parents[3] / "owlv2-torch"
-    if owlv2_repo.is_dir() and str(owlv2_repo) not in sys.path:
-        sys.path.insert(0, str(owlv2_repo))
 
 
 def extract_dataset_features(
@@ -35,14 +26,12 @@ def extract_dataset_features(
     owl_top_k: int = 300,
     owl_nms_iou: float = 0.5,
     device: str = "cuda",
-    owlv2_repo: Path | None = None,
     log_every: int = 40,
 ) -> dict[int, dict]:
     """Extract OWLv2 detections/patch embeddings and DINOv2 2x2 RoI features for every image.
 
     Each item in ``falcon_by_img[image_id]`` is ``(xyxy_box, class_idx, score)``.
     """
-    _ensure_owlv2_path(owlv2_repo)
     from OWLv2torch.torch_version.flame_dino import DinoRegions
     from OWLv2torch.torch_version.owlv2 import OwlV2
     from OWLv2torch.utils.tokenizer import tokenize
