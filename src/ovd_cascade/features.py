@@ -66,9 +66,7 @@ class CascadeExtractor:
         if falcon is not None:
             from falcon_perception.box_detector import FalconBoxDetector
 
-            opts = dict(falcon)
-            opts.setdefault("seq_batch_size", len(self.class_names))
-            self.falcon = FalconBoxDetector(device=falcon_device or device, **opts)
+            self.falcon = FalconBoxDetector(device=falcon_device or device, **falcon)
             self.falcon.set_queries(self.class_names)
 
     def falcon_detections(self, img: Image.Image) -> list[tuple[list[float], int, float]]:

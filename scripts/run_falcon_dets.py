@@ -33,7 +33,8 @@ def main():
     ap.add_argument("--model-id", default="600m")
     ap.add_argument("--max-new-tokens", type=int, default=256)
     ap.add_argument("--seq-batch-size", type=int, default=None)
-    ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--batch-size", type=int, default=8, help="Images per detector call")
+    ap.add_argument("--compile", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--no-prefix-sharing", action="store_true")
     args = ap.parse_args()
 
@@ -55,7 +56,8 @@ def main():
         images,
         class_names,
         model_id=args.model_id,
-        compile=not args.no_compile,
+        compile=args.compile,
+        batch_size=args.batch_size,
         prefix_sharing=not args.no_prefix_sharing,
         max_new_tokens=args.max_new_tokens,
         seq_batch_size=args.seq_batch_size,
