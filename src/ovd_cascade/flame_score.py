@@ -85,6 +85,13 @@ def fit_flame_svms(
     return svms
 
 
+def make_flame_scorer(svms: list[dict | None], *, device: str = "cuda"):
+    """Build an ``RBFScorer`` holding every fitted class SVM on ``device``."""
+    from OWLv2torch.torch_version.flame_svm import RBFScorer
+
+    return RBFScorer(svms, device=torch.device(device))
+
+
 def score_flame_svms(
     svms: list[dict | None],
     val_ids: list[int],
@@ -94,12 +101,15 @@ def score_flame_svms(
     *,
     dino_w: float = 0.25,
     device: str = "cuda",
+    scorer=None,
 ) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor]]:
-    """Score ``val_ids`` with fitted ``svms``, returning ``(margins_by_img, has_svm_by_img)``."""
-    from OWLv2torch.torch_version.flame_svm import RBFScorer
+    """Score ``val_ids`` with fitted ``svms``, returning ``(margins_by_img, has_svm_by_img)``.
 
+    Pass a prebuilt ``scorer`` (:func:`make_flame_scorer`) to avoid re-uploading SVMs per call.
+    """
     fitted_mask = torch.tensor([1.0 if s is not None else 0.0 for s in svms], dtype=torch.float32)
-    scorer = RBFScorer(svms, device=torch.device(device))
+    if scorer is None:
+        scorer = make_flame_scorer(svms, device=device)
     margins: dict[int, torch.Tensor] = {}
     has_svm: dict[int, torch.Tensor] = {}
     with torch.no_grad():

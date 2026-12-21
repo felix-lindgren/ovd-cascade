@@ -52,6 +52,37 @@ PYTHONPATH=src ../owlv2-torch/.venv/bin/python scripts/run_cascade_bench.py \
   --out runs/flir200_results.json
 ```
 
+## Python API (fit / save / detect)
+`Cascade` wraps the benchmark's best pipelines behind one object. Fitting matches one outer fold of
+`run_cascade_bench.py` exactly (FLAME SVMs + prototypes fitted on all support, meta-reranker trained on
+leak-free inner-CV margins); fold-0 scores and mAP/F1 reproduce the bench bit-for-bit on DIOR200,
+FLIR200 and COCO100 for every mode.
+
+```python
+from ovd_cascade import Cascade, CascadeConfig
+
+cas = Cascade(CascadeConfig(["person", "bicycle", "car", "dog"], mode="meta",
+                            meta_model="logreg", meta_features="flame+proto"))
+records = cas.fit([(img_or_path, boxes_xyxy, labels), ...])   # labels: indices or class names
+cas.save("runs/flir_cascade.pt")
+
+cas = Cascade.load("runs/flir_cascade.pt")                     # GBDT meta: allow_pickle=True
+boxes, scores, labels = cas.detect("frame.jpg", threshold=0.3)
+```
+
+- **Modes:** `zeroshot`, `flame`, `flame+proto` (prototype fallback for classes without an SVM), `meta`
+  (`logreg`/`gbdt` over `base`, `proto` (0-SVM), `flame` or `flame+proto` features). `meta` needs >= 2 support images.
+- **Cached features:** `fit_records(records, gt_by_img, image_ids)` / `detect_records(records)` take the
+  per-image records `extract_dataset_features` caches, so no re-extraction is needed.
+- **Post-processing:** `detect(..., threshold, top_k=100, nms=None, ios_power="auto")`; `auto` applies
+  Semantic-IoS (0.5) to `zeroshot`/`flame*` and nothing to calibrated `meta` probabilities.
+- **Checkpoints** hold config + SVMs + prototypes + meta model (not support features) and the extraction
+  settings (`config.extractor`); scores are only valid on records extracted with those settings.
+- **Environment:** in-process Falcon (`detect` on raw images) needs Falcon-Perception *and* current
+  OWLv2torch (Triton >= 3.9) in one venv; neither `../evals/.venv` (old OWLv2torch pin, Triton 3.8) nor
+  `../owlv2-torch/.venv` (no Falcon) has both yet. Until then pass `falcon_dets=` to `fit`/`detect`
+  (with `cas.build_extractor(falcon=False)`), or use the cached-record path.
+
 ## Tests
 ```bash
 PYTHONPATH=src ../owlv2-torch/.venv/bin/pytest -q

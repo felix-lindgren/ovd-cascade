@@ -125,6 +125,82 @@ def build_meta_flame_proto_features(
     return np.concatenate([xf, extra], axis=1)
 
 
+def fit_meta(X: np.ndarray, y: np.ndarray, *, model_type: str = "logreg", seed: int = 0) -> dict:
+    """Fit a balanced ``logreg`` (standardized) or ``gbdt`` meta-reranker; returns ``{"type", "clf", "scaler"}``."""
+    if model_type == "gbdt":
+        clf = HistGradientBoostingClassifier(
+            max_depth=4,
+            max_iter=150,
+            learning_rate=0.05,
+            l2_regularization=1.0,
+            class_weight="balanced",
+            random_state=seed,
+        )
+        clf.fit(X, y)
+        return {"type": "gbdt", "clf": clf, "scaler": None}
+    if model_type == "logreg":
+        scaler = StandardScaler().fit(X)
+        clf = LogisticRegression(C=0.5, max_iter=500, class_weight="balanced")
+        clf.fit(scaler.transform(X), y)
+        return {"type": "logreg", "clf": clf, "scaler": scaler}
+    raise ValueError(f"Unknown model_type: {model_type!r}")
+
+
+def predict_meta(meta: dict, X: np.ndarray) -> torch.Tensor:
+    """Positive-class probability for every row of ``X``."""
+    if len(X) == 0:
+        return torch.zeros((0,))
+    if meta["scaler"] is not None:
+        X = meta["scaler"].transform(X)
+    return torch.from_numpy(meta["clf"].predict_proba(X)[:, 1].astype(np.float32))
+
+
+def meta_state_dict(meta: dict) -> dict:
+    """Serialize a fitted meta model. LogReg becomes plain tensors; GBDT is pickled into a uint8 tensor."""
+    if meta["type"] == "logreg":
+        clf, sc = meta["clf"], meta["scaler"]
+        return {
+            "type": "logreg",
+            "coef": torch.from_numpy(clf.coef_.copy()),
+            "intercept": torch.from_numpy(clf.intercept_.copy()),
+            "classes": torch.from_numpy(np.asarray(clf.classes_, dtype=np.float64)),
+            "scaler_mean": torch.from_numpy(sc.mean_.copy()),
+            "scaler_scale": torch.from_numpy(sc.scale_.copy()),
+            "scaler_var": torch.from_numpy(sc.var_.copy()),
+            "n_samples_seen": int(sc.n_samples_seen_),
+        }
+    if meta["type"] == "gbdt":
+        import pickle
+
+        blob = pickle.dumps(meta["clf"], protocol=pickle.HIGHEST_PROTOCOL)
+        return {"type": "gbdt", "pickle": torch.frombuffer(bytearray(blob), dtype=torch.uint8)}
+    raise ValueError(f"Unknown meta type: {meta['type']!r}")
+
+
+def meta_from_state_dict(state: dict, *, allow_pickle: bool = False) -> dict:
+    """Inverse of :func:`meta_state_dict`. GBDT needs ``allow_pickle=True`` (only for trusted files)."""
+    if state["type"] == "logreg":
+        sc = StandardScaler()
+        sc.mean_ = state["scaler_mean"].numpy()
+        sc.scale_ = state["scaler_scale"].numpy()
+        sc.var_ = state["scaler_var"].numpy()
+        sc.n_samples_seen_ = state["n_samples_seen"]
+        sc.n_features_in_ = len(sc.mean_)
+        clf = LogisticRegression(C=0.5, max_iter=500, class_weight="balanced")
+        clf.coef_ = state["coef"].numpy()
+        clf.intercept_ = state["intercept"].numpy()
+        clf.classes_ = state["classes"].numpy()
+        clf.n_features_in_ = clf.coef_.shape[1]
+        return {"type": "logreg", "clf": clf, "scaler": sc}
+    if state["type"] == "gbdt":
+        if not allow_pickle:
+            raise ValueError("GBDT meta models are pickled; load with allow_pickle=True only if you trust the file")
+        import pickle
+
+        return {"type": "gbdt", "clf": pickle.loads(state["pickle"].numpy().tobytes()), "scaler": None}
+    raise ValueError(f"Unknown meta type: {state['type']!r}")
+
+
 def fit_predict_meta(
     train_ids: list[int],
     val_ids: list[int],
@@ -145,35 +221,9 @@ def fit_predict_meta(
         ],
         axis=0,
     )
+    meta = fit_meta(X_tr, y_tr, model_type=model_type, seed=seed)
     out: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-    if model_type == "gbdt":
-        clf = HistGradientBoostingClassifier(
-            max_depth=4,
-            max_iter=150,
-            learning_rate=0.05,
-            l2_regularization=1.0,
-            class_weight="balanced",
-            random_state=seed,
-        )
-        clf.fit(X_tr, y_tr)
-        for i in val_ids:
-            u = records[i][union_key]
-            xv = feature_fn(i)
-            prob = torch.from_numpy(clf.predict_proba(xv)[:, 1].astype(np.float32)) if len(xv) else torch.zeros((0,))
-            out[i] = (u["boxes"], prob, u["labels"])
-    elif model_type == "logreg":
-        scaler = StandardScaler().fit(X_tr)
-        clf = LogisticRegression(C=0.5, max_iter=500, class_weight="balanced")
-        clf.fit(scaler.transform(X_tr), y_tr)
-        for i in val_ids:
-            u = records[i][union_key]
-            xv = feature_fn(i)
-            prob = (
-                torch.from_numpy(clf.predict_proba(scaler.transform(xv))[:, 1].astype(np.float32))
-                if len(xv)
-                else torch.zeros((0,))
-            )
-            out[i] = (u["boxes"], prob, u["labels"])
-    else:
-        raise ValueError(f"Unknown model_type: {model_type!r}")
+    for i in val_ids:
+        u = records[i][union_key]
+        out[i] = (u["boxes"], predict_meta(meta, feature_fn(i)), u["labels"])
     return out

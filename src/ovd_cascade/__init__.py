@@ -13,14 +13,23 @@ from .boxes import (
     xywh_to_xyxy,
     xyxy_to_xywh,
 )
+from .cascade import Cascade, CascadeConfig
 from .eval import evaluate_coco, evaluate_subset, make_dets
-from .flame_score import fit_and_score_flame, fit_flame_svms, nested_oof_flame, score_flame_svms
+from .flame_score import (
+    fit_and_score_flame,
+    fit_flame_svms,
+    make_flame_scorer,
+    nested_oof_flame,
+    score_flame_svms,
+)
 from .meta import (
     build_meta_base_features,
     build_meta_flame_proto_features,
     build_meta_full_features,
     build_meta_proto_features,
+    fit_meta,
     fit_predict_meta,
+    predict_meta,
 )
 from .proto_score import (
     combine_flame_with_proto_fallback,
@@ -31,6 +40,8 @@ from .proto_score import (
 )
 
 __all__ = [
+    "Cascade",
+    "CascadeConfig",
     "box_ios_matrix",
     "build_meta_base_features",
     "build_meta_flame_proto_features",
@@ -45,12 +56,15 @@ __all__ = [
     "fit_and_score_flame",
     "fit_and_score_proto_neg",
     "fit_flame_svms",
+    "fit_meta",
     "fit_predict_meta",
     "fit_proto_neg",
     "label_candidates",
     "make_dets",
+    "make_flame_scorer",
     "nested_oof_flame",
     "nested_oof_proto_neg",
+    "predict_meta",
     "score_flame_svms",
     "score_proto_neg",
     "semantic_ios_suppress",
