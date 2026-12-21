@@ -58,12 +58,12 @@ class CascadeExtractor:
 
         self.falcon = None
         if falcon is not None:
-            from openvocab_evals.detectors.falcon_perception import FalconPerceptionDetector
+            from falcon_perception.box_detector import FalconBoxDetector
 
             opts = dict(falcon)
             opts.setdefault("seq_batch_size", len(self.class_names))
-            self.falcon = FalconPerceptionDetector(device=falcon_device or device, **opts)
-            self.falcon.set_classes(self.class_names, query_template="{name}")
+            self.falcon = FalconBoxDetector(device=falcon_device or device, **opts)
+            self.falcon.set_queries(self.class_names)
 
     def falcon_detections(self, img: Image.Image) -> list[tuple[list[float], int, float]]:
         """Run Falcon on ``img`` and return ``[(xyxy, class_idx, score), ...]``."""

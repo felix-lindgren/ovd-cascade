@@ -23,13 +23,13 @@ def run_falcon_detections(
     log_every: int = 40,
 ) -> dict:
     """Run Falcon-Perception across ``images`` and return COCO-format detections plus timing."""
-    from openvocab_evals.detectors.falcon_perception import FalconPerceptionDetector
+    from falcon_perception.box_detector import FalconBoxDetector
 
     items = list(images)
     sbs = seq_batch_size if seq_batch_size is not None else len(class_names)
 
     t_load = time.time()
-    det = FalconPerceptionDetector(
+    det = FalconBoxDetector(
         model_id=model_id,
         engine_type=engine_type,
         dtype=dtype,
@@ -39,7 +39,7 @@ def run_falcon_detections(
         max_new_tokens=max_new_tokens,
         seq_batch_size=sbs,
     )
-    det.set_classes(class_names, query_template="{name}")
+    det.set_queries(class_names)
     load_s = time.time() - t_load
     print(f"Loaded Falcon-{model_id} in {load_s:.1f}s (seq_batch_size={sbs}, compile={compile}, prefix_sharing={prefix_sharing})")
 

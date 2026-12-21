@@ -1,7 +1,7 @@
 """Run Falcon-Perception with speedups on a COCO-format annotation file (+ optional subset manifest).
 
-Run inside evals/.venv so ``openvocab_evals`` is available:
-    PYTHONPATH=src ../evals/.venv/bin/python scripts/run_falcon_dets.py \
+Run in this project's venv (``uv sync --extra falcon``), which has Falcon-Perception:
+    .venv/bin/python scripts/run_falcon_dets.py \
         --ann-file /mnt/datasets/thermal/flir/val/thermal_annotations.json \
         --image-root /mnt/datasets/thermal/flir/val \
         --subset-file ../evals/runs/mllm-bench/subsets/flir200.json \

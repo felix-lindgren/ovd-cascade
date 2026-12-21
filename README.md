@@ -30,10 +30,10 @@ Instead of plain box fusion (`WBF`/`NMS`) — which fails catastrophically when 
 
 ## Usage
 
-### 1. Generate Falcon detections (uses `../evals/.venv`)
+### 1. Generate Falcon detections (uses `.venv`)
 ```bash
 TRITON_CACHE_DIR=/tmp/triton_cache TORCHINDUCTOR_CACHE_DIR=/tmp/inductor_cache \
-PYTHONPATH=src ../evals/.venv/bin/python scripts/run_falcon_dets.py \
+.venv/bin/python scripts/run_falcon_dets.py \
   --ann-file /mnt/datasets/thermal/flir/val/thermal_annotations.json \
   --image-root /mnt/datasets/thermal/flir/val \
   --subset-file ../evals/runs/mllm-bench/subsets/flir200.json \
@@ -78,12 +78,12 @@ boxes, scores, labels = cas.detect("frame.jpg", threshold=0.3)
   Semantic-IoS (0.5) to `zeroshot`/`flame*` and nothing to calibrated `meta` probabilities.
 - **Checkpoints** hold config + SVMs + prototypes + meta model (not support features) and the extraction
   settings (`config.extractor`); scores are only valid on records extracted with those settings.
-- **Environment:** in-process Falcon (`detect` on raw images) needs Falcon-Perception *and* current
-  OWLv2torch (Triton >= 3.9) in one venv; neither `../evals/.venv` (old OWLv2torch pin, Triton 3.8) nor
-  `../owlv2-torch/.venv` (no Falcon) has both yet. Until then pass `falcon_dets=` to `fit`/`detect`
-  (with `cas.build_extractor(falcon=False)`), or use the cached-record path.
+- **Environment:** this project's own venv (`uv sync --all-extras`) has Falcon-Perception and OWLv2torch
+  (Triton >= 3.9) together, so in-process Falcon (`detect` on raw images) runs there. Falcon comes in as
+  `falcon_perception.box_detector.FalconBoxDetector`, not through openvocab-evals. Both packages are
+  installed from their pushed GitHub commits (see `uv.lock`), not the sibling checkouts.
 
 ## Tests
 ```bash
-PYTHONPATH=src ../owlv2-torch/.venv/bin/pytest -q
+.venv/bin/pytest -q
 ```

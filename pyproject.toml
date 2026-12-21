@@ -24,13 +24,11 @@ owl = [
 ]
 falcon = [
     "falcon-perception",
-    "openvocab-evals",
 ]
 extract = ["datasets", "timm"]
 all = [
     "OWLv2torch",
     "falcon-perception",
-    "openvocab-evals",
     "datasets",
     "timm",
 ]
@@ -39,7 +37,6 @@ dev = ["pytest"]
 [tool.uv.sources]
 OWLv2torch = { git = "https://github.com/felix-lindgren/owlv2-torch" }
 falcon-perception = { git = "https://github.com/felix-lindgren/Falcon-Perception" }
-openvocab-evals = { git = "https://github.com/felix-lindgren/detection-evals" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ovd_cascade"]
