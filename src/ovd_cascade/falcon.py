@@ -39,7 +39,7 @@ def run_falcon_detections(
         cudagraph=cudagraph,
         prefix_sharing=prefix_sharing,
         max_new_tokens=max_new_tokens,
-        seq_batch_size=seq_batch_size,
+        **({} if seq_batch_size is None else {"seq_batch_size": seq_batch_size}),  # else the detector's default
     )
     det.set_queries(class_names)
     load_s = time.time() - t_load
