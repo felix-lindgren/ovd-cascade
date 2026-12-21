@@ -7,7 +7,38 @@ Instead of plain box fusion (`WBF`/`NMS`) — which fails catastrophically when 
 2. Matches **every** Falcon proposal to its best-IoU OWLv2 patch over *all* patches (not just top-k) and extracts **DINOv2-large 2×2 RoIAlign** features for both OWLv2 and Falcon boxes in a single pass.
 3. Scores the union pool with **zero-shot OWL-patch rescoring**, **FLAME RBF-SVMs** (`owl+dino` and `dino`-only), **training-free instance-balanced prototypes + hard-negative decay** (`proto_score.py`, works from 1-shot and as a zero-SVM fast mode), **Semantic-IoS duplicate suppression** (`semantic_ios_suppress` for 0-shot / standalone FLAME), or a **Meta-LogReg / Meta-GBDT** reranker over agreement flags, scores, `pair_iou`, `owl_patch_iou`, box area, and nested-CV FLAME / Proto margins.
 
-## Verified Results (2026-12-20, RTX 5070 Ti, leak-free nested 5-fold CV)
+## Results with open labels (2026-12-21, leak-free nested 5-fold CV)
+
+The cascade used to keep each OWLv2 box's zero-shot class, so adaptation could never fix a wrong name. Now FLAME
+scores every class first and the label is chosen afterwards. Same images and outer folds for every row (mAP / best F1):
+
+| | DIOR200 | FLIR200 | COCO100 |
+|---|---|---|---|
+| Zero-shot labels, LogReg +FLAME (OWL + Falcon) | 0.272 / 0.686 | 0.393 / 0.824 | 0.550 / 0.690 |
+| Library FLAME, its best mAP setting per dataset | 0.345 / 0.629 | 0.400 / 0.799 | 0.548 / 0.651 |
+| Open labels, LogReg +FLAME, no Falcon | 0.331 / 0.708 | 0.388 / 0.782 | 0.531 / 0.661 |
+| **Open labels, LogReg +FLAME, OWL + Falcon (default)** | **0.356 / 0.729** | **0.400 / 0.825** | **0.561 / 0.686** |
+
+Paired image bootstraps (difference +/- SE):
+
+| | DIOR200 | FLIR200 | COCO100 |
+|---|---|---|---|
+| Default vs library FLAME, mAP | +0.011 +/- 0.012 | -0.001 +/- 0.038 | +0.014 +/- 0.010 |
+| Default vs library FLAME, F1 | **+0.100 +/- 0.020** | **+0.026 +/- 0.006** | **+0.035 +/- 0.016** |
+| Adding Falcon, mAP | **+0.025 +/- 0.008** | +0.012 +/- 0.027 | **+0.030 +/- 0.012** |
+| Adding Falcon, F1 | **+0.021 +/- 0.007** | **+0.044 +/- 0.006** | +0.024 +/- 0.013 |
+
+- **Against library FLAME the gain is F1, not mAP.** On DIOR the meta-reranker gets most of it without Falcon
+  (+0.078 F1); on FLIR and COCO it takes both (without Falcon: -0.017 and +0.011 F1).
+- **Opening the labels** (FLAME on OWLv2 boxes, alpha 8, nothing else changed): DIOR +0.110 +/- 0.015 mAP, FLIR
+  +0.000, COCO **-0.057**. The COCO loss is the fixed alpha: tuned on the support images it lands at 0.5-2 there and 4-16 on DIOR.
+- **The DINO weight never worked in `flame_score.py`:** it is applied before standardization, which cancels it (DINO
+  gets 84% of the kernel, not 25%). `open_label.py` applies it afterwards: with open labels and alpha 8, COCO +0.104, DIOR
+  +0.021, FLIR +0.003 mAP. The `open_labels=False` path keeps the old behaviour so earlier numbers reproduce.
+- **Noise:** redrawing the random negatives moves mAP by 0.002-0.006 on average (up to 0.012). F1 uses the best threshold on the
+  evaluated images for every row, and the default variant was picked after seeing these datasets.
+
+## Earlier results with zero-shot labels (2026-12-20, RTX 5070 Ti, leak-free nested 5-fold CV)
 
 5-fold image-grouped CV (pooled out-of-fold, strictly leak-free inner-CV stacking) across 3 distinct modalities:
 
@@ -52,17 +83,29 @@ PYTHONPATH=src ../owlv2-torch/.venv/bin/python scripts/run_cascade_bench.py \
   --out runs/flir200_results.json
 ```
 
+### 3. Open-label benchmark and the library FLAME baseline
+Both read the cache of step 2 and use the same outer folds:
+```bash
+python scripts/run_open_bench.py margins --cache runs/flir200_features.pt --margins runs/flir200_margins.pt   # GPU
+python scripts/run_open_bench.py eval --cache runs/flir200_features.pt --margins runs/flir200_margins.pt \
+  --save-dets runs/flir200_open_dets.pt --out runs/flir200_open.json                                          # CPU; --proto adds prototypes
+for k in 0 1 2 3 4; do python scripts/run_flame_baseline.py --cache runs/flir200_features.pt \
+  --image-root /mnt/datasets/thermal/flir/val --dets runs/flir200_lib --fold $k; done
+python scripts/run_flame_baseline.py --cache runs/flir200_features.pt --dets runs/flir200_lib --merge \
+  --open-dets runs/flir200_open_dets.pt --out runs/flir200_library.json
+```
+
 ## Python API (fit / save / detect)
-`Cascade` wraps the benchmark's best pipelines behind one object. Fitting matches one outer fold of
-`run_cascade_bench.py` exactly (FLAME SVMs + prototypes fitted on all support, meta-reranker trained on
-leak-free inner-CV margins); fold-0 scores and mAP/F1 reproduce the bench bit-for-bit on DIOR200,
-FLIR200 and COCO100 for every mode.
+`Cascade` wraps the pipeline behind one object: FLAME SVMs fitted on all support images, and the
+meta-reranker trained on leak-free inner-CV margins. With the default open labels, fitting mirrors one outer
+fold of `run_open_bench.py` (FLIR200 fold 0: scores within 0.002, mAP 0.4020 vs 0.4019);
+`open_labels=False` mirrors `run_cascade_bench.py`.
 
 ```python
 from ovd_cascade import Cascade, CascadeConfig
 
 cas = Cascade(CascadeConfig(["person", "bicycle", "car", "dog"], mode="meta",
-                            meta_model="logreg", meta_features="flame+proto"))
+                            meta_model="logreg"))
 records = cas.fit([(img_or_path, boxes_xyxy, labels), ...])   # labels: indices or class names
 cas.save("runs/flir_cascade.pt")
 
@@ -72,12 +115,17 @@ boxes, scores, labels = cas.detect("frame.jpg", threshold=0.3)
 
 - **Modes:** `zeroshot`, `flame`, `flame+proto` (prototype fallback for classes without an SVM), `meta`
   (`logreg`/`gbdt` over `base`, `proto` (0-SVM), `flame` or `flame+proto` features). `meta` needs >= 2 support images.
+- **Labels:** `open_labels=True` (default) scores every class on the top 1000 class-agnostic proposals and picks
+  labels afterwards; `False` keeps OWLv2's zero-shot label. `alpha="auto"` picks the FLAME weight by out-of-fold
+  mAP on the support images. `multi_label=True` lets a box carry several classes; `use_falcon=False` drops Falcon boxes.
 - **Cached features:** `fit_records(records, gt_by_img, image_ids)` / `detect_records(records)` take the
   per-image records `extract_dataset_features` caches, so no re-extraction is needed.
 - **Post-processing:** `detect(..., threshold, top_k=100, nms=None, ios_power="auto")`; `auto` applies
   Semantic-IoS (0.5) to `zeroshot`/`flame*` and nothing to calibrated `meta` probabilities.
 - **Checkpoints** hold config + SVMs + prototypes + meta model (not support features) and the extraction
-  settings (`config.extractor`); scores are only valid on records extracted with those settings.
+  settings (`config.extractor`); scores are only valid on records extracted with those settings. Checkpoints from
+  before open labels (format 1) still load and keep zero-shot labels; feature caches from before then need
+  re-extraction, or `open_labels=False`.
 - **Environment:** this project's own venv (`uv sync --all-extras`) has Falcon-Perception and OWLv2torch
   (Triton >= 3.9) together, so in-process Falcon (`detect` on raw images) runs there. Falcon comes in as
   `falcon_perception.box_detector.FalconBoxDetector`, not through openvocab-evals. Both packages are

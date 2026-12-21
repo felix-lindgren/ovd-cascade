@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import io
 import sys
 from collections import defaultdict
@@ -133,3 +135,67 @@ def evaluate_subset(
     sub_gt = {i: gt_by_img_all[i] for i in eval_ids}
     sub_boxes = {i: boxes_by_img[i] for i in eval_ids}
     return evaluate_coco(gt_dict, make_dets(sub_boxes), sub_gt, name, max_dets=max_dets)
+
+
+def coco_ap_eval(
+    dets_by_img: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    gt_by_img: dict[int, list],
+    num_classes: int,
+    *,
+    max_dets: int = 100,
+) -> COCOeval:
+    """Matched (not accumulated) all-area COCOeval over the images of ``dets_by_img``."""
+    ids = sorted(dets_by_img)
+    anns = []
+    for i in ids:
+        for box, c in gt_by_img.get(i, []):
+            x, y, w, h = xyxy_to_xywh(box)
+            anns.append({"id": len(anns) + 1, "image_id": i, "category_id": int(c), "bbox": [x, y, w, h],
+                         "area": w * h, "iscrowd": 0})
+    with contextlib.redirect_stdout(io.StringIO()):
+        gt = COCO()
+        gt.dataset = {"images": [{"id": i} for i in ids], "annotations": anns,
+                      "categories": [{"id": c, "name": str(c)} for c in range(num_classes)]}
+        gt.createIndex()
+        dets = make_dets(dets_by_img)
+        ev = COCOeval(gt, gt.loadRes(dets) if dets else COCO(), "bbox")
+        ev.params.imgIds = ids
+        ev.params.areaRng, ev.params.areaRngLbl = [[0, 1e10]], ["all"]
+        ev.params.maxDets = [max_dets]
+        ev.evaluate()
+    return ev
+
+
+def _accumulated_map(ev: COCOeval, image_rows=None) -> float:
+    n_img = len(ev.params.imgIds)
+    if image_rows is not None:
+        ev = copy.copy(ev)
+        per_class = [ev.evalImgs[k * n_img : (k + 1) * n_img] for k in range(len(ev.params.catIds))]
+        ev.evalImgs = [cls[i] for cls in per_class for i in image_rows]
+        ev.params = copy.deepcopy(ev.params)
+        ev.params.imgIds = list(range(len(image_rows)))
+        ev._paramsEval = copy.deepcopy(ev.params)
+    with contextlib.redirect_stdout(io.StringIO()):
+        ev.accumulate()
+    p = ev.eval["precision"]
+    p = p[p > -1]
+    return float(p.mean()) if p.size else 0.0
+
+
+def fast_map(dets_by_img, gt_by_img, num_classes: int, *, max_dets: int = 100) -> float:
+    """COCO mAP@[.5:.95] over all areas, without the other metrics (for selection on support images)."""
+    return _accumulated_map(coco_ap_eval(dets_by_img, gt_by_img, num_classes, max_dets=max_dets))
+
+
+def paired_bootstrap(ev_a: COCOeval, ev_b: COCOeval, *, draws: int = 200, seed: int = 0) -> dict:
+    """Image bootstrap of ``mAP(b) - mAP(a)``: difference, SE and 95% interval."""
+    n = len(ev_a.params.imgIds)
+    if ev_a.params.imgIds != ev_b.params.imgIds:
+        raise ValueError("both evaluations must cover the same images")
+    rng = np.random.default_rng(seed)
+    d = []
+    for _ in range(draws):
+        rows = rng.integers(0, n, n)
+        d.append(_accumulated_map(ev_b, rows) - _accumulated_map(ev_a, rows))
+    lo, hi = np.percentile(d, [2.5, 97.5])
+    return {"diff": _accumulated_map(ev_b) - _accumulated_map(ev_a), "se": float(np.std(d)), "lo": float(lo), "hi": float(hi)}

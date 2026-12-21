@@ -1,6 +1,10 @@
 """Feature extraction: one OWLv2 forward + one DINOv2 forward per image, matching every
 Falcon proposal to its best-IoU OWLv2 patch over ALL patches (not just top-k) and pooling
 2x2 DINOv2 RoIAlign features for both OWLv2 and Falcon boxes in a single call.
+
+``rec["props"]`` holds class-agnostic OWLv2 proposals with the logits of *every* class, so the
+class of a box can be decided after adaptation (see ``open_label.py``). ``rec["owl"]`` is the
+zero-shot detection list, whose labels are fixed at the zero-shot argmax.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ class CascadeExtractor:
         dino_long_side: int = 560,
         owl_top_k: int = 300,
         owl_nms_iou: float = 0.5,
+        prop_top_k: int = 1000,
         device: str = "cuda",
         falcon: dict | None = None,
         falcon_device: str | None = None,
@@ -44,6 +49,7 @@ class CascadeExtractor:
         self.class_names = list(class_names)
         self.owl_top_k = owl_top_k
         self.owl_nms_iou = owl_nms_iou
+        self.prop_top_k = prop_top_k
         self.device = device
 
         print(f"Loading OWLv2-{owl_size}...")
@@ -104,18 +110,13 @@ class CascadeExtractor:
         max_scores, max_cls = (logits.sigmoid() * obj.sigmoid().unsqueeze(-1)).max(dim=-1)
         topk_n = min(self.owl_top_k, len(max_scores))
         top_vals, top_idx = max_scores.topk(topk_n)
-        owl_boxes = pboxes[top_idx]
-        owl_labels = max_cls[top_idx]
-        owl_logits_c = logits[top_idx, owl_labels]
-        owl_obj = obj[top_idx]
-        owl_embeds = cembeds[top_idx]
-        keep = batched_nms(owl_boxes, top_vals, owl_labels, self.owl_nms_iou)
-        owl_boxes = owl_boxes[keep]
-        owl_scores = top_vals[keep]
-        owl_labels = owl_labels[keep]
-        owl_logits_c = owl_logits_c[keep]
-        owl_obj = owl_obj[keep]
-        owl_embeds = owl_embeds[keep]
+        keep = top_idx[batched_nms(pboxes[top_idx], top_vals, max_cls[top_idx], self.owl_nms_iou)]
+        # Class-agnostic proposals: best objectness, plus every zero-shot candidate.
+        by_obj = obj.topk(min(self.prop_top_k, len(obj))).indices
+        prop_idx = torch.cat([by_obj, top_idx[~torch.isin(top_idx, by_obj)]])
+        row_of = torch.full((len(obj),), -1, dtype=torch.long, device=device)
+        row_of[prop_idx] = torch.arange(len(prop_idx), device=device)
+        owl_rows = row_of[keep]
 
         if flist:
             f_boxes = torch.tensor([x[0] for x in flist], dtype=torch.float32, device=device)
@@ -126,6 +127,7 @@ class CascadeExtractor:
             ious_fp = box_iou(f_boxes, pboxes)
             best_iou, best_p = ious_fp.max(dim=1)
             f_owl_embeds = cembeds[best_p]
+            f_owl_logits = logits[best_p]
             f_owl_logits_c = logits[best_p, f_labels]
             f_owl_obj = obj[best_p]
             f_owl_zs = f_owl_logits_c.sigmoid() * f_owl_obj.sigmoid()
@@ -134,42 +136,45 @@ class CascadeExtractor:
             f_labels = torch.zeros((0,), dtype=torch.long, device=device)
             f_scores = torch.zeros((0,), device=device)
             f_owl_embeds = torch.zeros((0, cembeds.shape[-1]), device=device)
+            f_owl_logits = torch.zeros((0, logits.shape[-1]), device=device)
             f_owl_logits_c = torch.zeros((0,), device=device)
             f_owl_obj = torch.zeros((0,), device=device)
             f_owl_zs = torch.zeros((0,), device=device)
             best_iou = torch.zeros((0,), device=device)
 
-        n_owl, n_fal = len(owl_boxes), len(f_boxes)
-        if n_owl + n_fal > 0:
-            both_boxes = torch.cat([owl_boxes, f_boxes], dim=0)
-            dino_pooled = dino(img, both_boxes).cpu().to(torch.float16)
-            owl_dino = dino_pooled[:n_owl]
-            fal_dino = dino_pooled[n_owl:]
-        else:
-            owl_dino = torch.zeros((0, dino.dim * 4), dtype=torch.float16)
-            fal_dino = torch.zeros((0, dino.dim * 4), dtype=torch.float16)
+        n_prop = len(prop_idx)
+        dino_pooled = dino(img, torch.cat([pboxes[prop_idx], f_boxes], dim=0)).cpu().to(torch.float16)
+        rows_cpu = owl_rows.cpu()
 
         return {
             "size": (W, H),
+            "props": {
+                "boxes": pboxes[prop_idx].cpu(),
+                "logits": logits[prop_idx].cpu(),
+                "obj": obj[prop_idx].cpu(),
+                "owl_embeds": cembeds[prop_idx].cpu().to(torch.float16),
+                "dino_2x2": dino_pooled[:n_prop],
+            },
             "owl": {
-                "boxes": owl_boxes.cpu(),
-                "scores": owl_scores.cpu(),
-                "labels": owl_labels.cpu(),
-                "logits_c": owl_logits_c.cpu(),
-                "obj": owl_obj.cpu(),
-                "owl_embeds": owl_embeds.cpu().to(torch.float16),
-                "dino_2x2": owl_dino,
+                "boxes": pboxes[keep].cpu(),
+                "scores": max_scores[keep].cpu(),
+                "labels": max_cls[keep].cpu(),
+                "logits_c": logits[keep, max_cls[keep]].cpu(),
+                "obj": obj[keep].cpu(),
+                "owl_embeds": cembeds[keep].cpu().to(torch.float16),
+                "dino_2x2": dino_pooled[:n_prop][rows_cpu],
             },
             "falcon": {
                 "boxes": f_boxes.cpu(),
                 "scores": f_scores.cpu(),
                 "labels": f_labels.cpu(),
+                "logits": f_owl_logits.cpu(),
                 "logits_c": f_owl_logits_c.cpu(),
                 "obj": f_owl_obj.cpu(),
                 "owl_zs": f_owl_zs.cpu(),
                 "owl_patch_iou": best_iou.cpu(),
                 "owl_embeds": f_owl_embeds.cpu().to(torch.float16),
-                "dino_2x2": fal_dino,
+                "dino_2x2": dino_pooled[n_prop:],
             },
         }
 
@@ -184,6 +189,7 @@ def extract_dataset_features(
     dino_long_side: int = 560,
     owl_top_k: int = 300,
     owl_nms_iou: float = 0.5,
+    prop_top_k: int = 1000,
     device: str = "cuda",
     log_every: int = 40,
 ) -> dict[int, dict]:
@@ -198,6 +204,7 @@ def extract_dataset_features(
         dino_long_side=dino_long_side,
         owl_top_k=owl_top_k,
         owl_nms_iou=owl_nms_iou,
+        prop_top_k=prop_top_k,
         device=device,
     )
     records: dict[int, dict] = {}

@@ -103,9 +103,11 @@ def build_union_pool(rec: dict, iou_thr: float = 0.55) -> dict[str, torch.Tensor
     embedding/logits along with agreement flags, Falcon's rank score, and ``pair_iou`` (box-to-box
     OWL/Falcon IoU). Unmatched Falcon boxes keep their own coordinates and carry their best-IoU
     matched OWLv2 patch embedding/logits, ``owl_patch_iou`` (Falcon-to-raw-OWL-patch IoU), and
-    their DINO 2x2 RoI feature.
+    their DINO 2x2 RoI feature. When both parts carry ``row`` (see ``open_label.open_record``), each
+    candidate keeps the row its features come from.
     """
     o, f = rec["owl"], rec["falcon"]
+    rows_list = [] if "row" in o and "row" in f else None
     boxes_list, labels_list, embeds_list, dino_list = [], [], [], []
     logits_c_list, obj_list, zs_list = [], [], []
     has_f_list, has_o_list, f_rank_list, o_zs_list = [], [], [], []
@@ -150,6 +152,8 @@ def build_union_pool(rec: dict, iou_thr: float = 0.55) -> dict[str, torch.Tensor
             logits_c_list.append(float(o["logits_c"][oi]))
             obj_list.append(float(o["obj"][oi]))
             zs_list.append(float(o["scores"][oi]))
+            if rows_list is not None:
+                rows_list.append(int(o["row"][oi]))
 
         for jj, fi in enumerate(f_idx.tolist()):
             if not avail_f[jj]:
@@ -167,7 +171,10 @@ def build_union_pool(rec: dict, iou_thr: float = 0.55) -> dict[str, torch.Tensor
             o_zs_list.append(0.0)
             pair_iou_list.append(0.0)
             owl_patch_iou_list.append(float(f["owl_patch_iou"][fi]))
+            if rows_list is not None:
+                rows_list.append(int(f["row"][fi]))
 
+    extra = {} if rows_list is None else {"row": torch.tensor(rows_list, dtype=torch.long)}
     if not boxes_list:
         return {
             "boxes": torch.zeros((0, 4)),
@@ -183,6 +190,7 @@ def build_union_pool(rec: dict, iou_thr: float = 0.55) -> dict[str, torch.Tensor
             "o_zs": torch.zeros((0,)),
             "pair_iou": torch.zeros((0,)),
             "owl_patch_iou": torch.zeros((0,)),
+            **extra,
         }
     return {
         "boxes": torch.stack(boxes_list),
@@ -198,6 +206,7 @@ def build_union_pool(rec: dict, iou_thr: float = 0.55) -> dict[str, torch.Tensor
         "o_zs": torch.tensor(o_zs_list),
         "pair_iou": torch.tensor(pair_iou_list),
         "owl_patch_iou": torch.tensor(owl_patch_iou_list),
+        **extra,
     }
 
 

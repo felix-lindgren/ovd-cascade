@@ -9,8 +9,11 @@
 ``fit_records`` / ``detect_records`` work on cached per-image records (the format
 ``extract_dataset_features`` writes), so existing feature caches need no re-extraction.
 
-Fitting mirrors one outer fold of ``scripts/run_cascade_bench.py``: FLAME SVMs and prototypes are
-fitted on all support images, and the meta-reranker is trained on leak-free inner-CV (OOF) margins.
+With ``open_labels`` (the default) FLAME scores every class on class-agnostic proposals and boxes get
+their label afterwards (``open_label.py``); fitting mirrors one outer fold of
+``scripts/run_open_bench.py``. ``open_labels=False`` keeps OWLv2's zero-shot labels and mirrors
+``scripts/run_cascade_bench.py``. Either way SVMs and prototypes are fitted on all support images and
+the meta-reranker is trained on leak-free inner-CV (OOF) margins.
 """
 
 from __future__ import annotations
@@ -35,11 +38,23 @@ from .meta import (
     meta_state_dict,
     predict_meta,
 )
+from .open_label import (
+    ProposalTable,
+    fit_bank,
+    has_svm,
+    oof_margins,
+    open_record,
+    pick,
+    sample_support,
+    score_bank,
+    select_alpha,
+)
 from .proto_score import fit_proto_neg, nested_oof_proto_neg, score_proto_neg
 
 MODES = ("zeroshot", "flame", "flame+proto", "meta")
 META_FEATURES = ("base", "proto", "flame", "flame+proto")
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # 1: zero-shot labels only
+FROZEN_ALPHA = 8.0
 
 DEFAULT_FALCON = {
     "model_id": "600m",
@@ -59,6 +74,7 @@ def _default_extractor() -> dict:
         "dino_long_side": 560,
         "owl_top_k": 300,
         "owl_nms_iou": 0.5,
+        "prop_top_k": 1000,
         "falcon": dict(DEFAULT_FALCON),
     }
 
@@ -73,6 +89,11 @@ class CascadeConfig:
       - ``flame+proto``: as ``flame``, with the prototype margin for classes without a fitted SVM.
       - ``meta``: ``meta_model`` (``logreg``/``gbdt``) over ``meta_features`` (base 10 + optional FLAME/Proto).
 
+    ``open_labels`` lets adaptation choose each OWLv2 box's class; ``False`` fixes it at the zero-shot
+    argmax. ``alpha="auto"`` picks the FLAME weight by out-of-fold mAP on the support images (8 with
+    ``open_labels=False``). ``objectness_power``, ``multi_label`` (several classes per box; helps
+    overlapping categories) and ``use_falcon`` only apply to open labels.
+
     ``extractor`` holds the extraction settings (OWLv2 size, DINO backbone and resolution, OWL top-k/NMS,
     Falcon kwargs). Scores are only valid on records extracted with the same settings.
     """
@@ -80,10 +101,14 @@ class CascadeConfig:
     class_names: list[str]
     mode: str = "meta"
     meta_model: str = "logreg"
-    meta_features: str = "flame+proto"
+    meta_features: str = "flame"
+    open_labels: bool = True
+    multi_label: bool = False
+    use_falcon: bool = True
     union_iou: float = 0.55
     dino_w: float = 0.25
-    alpha: float = 8.0
+    alpha: float | str = "auto"
+    objectness_power: float = 0.5
     svm_c: float = 1.0
     max_per_class: int = 3500
     svm_max_iter: int = 120
@@ -107,6 +132,8 @@ class CascadeConfig:
             raise ValueError(f"meta_model must be 'logreg' or 'gbdt', got {self.meta_model!r}")
         if self.neg_agg not in ("max", "top5", "topk"):
             raise ValueError(f"neg_agg must be 'max', 'top5' or 'topk', got {self.neg_agg!r}")
+        if isinstance(self.alpha, str) and self.alpha != "auto":
+            raise ValueError(f"alpha must be a number or 'auto', got {self.alpha!r}")
 
     # Which fitted components the mode needs.
     @property
@@ -151,6 +178,7 @@ class Cascade:
         self.proto_od: tuple[list, list] | None = None
         self.proto_dino: tuple[list, list] | None = None
         self.meta: dict | None = None
+        self.alpha: float = FROZEN_ALPHA if config.alpha == "auto" else float(config.alpha)
         self._scorer_od = None
         self._scorer_dino = None
         self.fit_info: dict = {}
@@ -228,6 +256,9 @@ class Cascade:
         gt = {i: list(gt_by_img.get(i, [])) for i in ids}
         if cfg.mode == "meta" and len(ids) < 2:
             raise ValueError("meta mode needs >= 2 support images for inner-CV stacking; use mode='flame+proto'")
+        self.svms_od = self.svms_dino = self.proto_od = self.proto_dino = self.meta = None
+        if cfg.open_labels and cfg.mode != "zeroshot":
+            return self._fit_open(records, gt, ids)
         pools = self._pools(records, ids)
         svm_kw = dict(
             dino_w=cfg.dino_w, svm_c=cfg.svm_c, max_per_class=cfg.max_per_class,
@@ -240,7 +271,6 @@ class Cascade:
         if cfg.needs_proto_dino:
             dino_cache = {i: build_feature_block(pools[i]["union"], "dino", dino_w=cfg.dino_w) for i in ids}
 
-        self.svms_od = self.svms_dino = self.proto_od = self.proto_dino = self.meta = None
         if cfg.needs_flame_od:
             self.svms_od = fit_flame_svms(ids, pools, gt, "union", "owl+dino", C, seed=cfg.seed, **svm_kw)
         if cfg.needs_flame_dino:
@@ -273,15 +303,21 @@ class Cascade:
                 comps["pd_d"], comps["pm_d"], _ = nested_oof_proto_neg(
                     ids, [], pools, gt, "union", "dino", C, seed=cfg.seed + 50, feat_cache=dino_cache, **pnest
                 )
-            X = np.concatenate([self._meta_features(pools[i], {k: v[i] for k, v in comps.items()}) for i in ids], axis=0)
-            y = np.concatenate(
-                [label_candidates(pools[i]["union"]["boxes"], pools[i]["union"]["labels"], gt[i]).numpy() for i in ids],
-                axis=0,
-            )
-            if len(np.unique(y)) < 2:
-                raise ValueError("support pool has no positive (or no negative) union candidates; cannot fit meta")
-            self.meta = fit_meta(X, y, model_type=cfg.meta_model, seed=cfg.seed)
+            self._fit_meta(pools, gt, ids, comps)
+        self._record_fit(pools, gt, ids)
+        return self
 
+    def _fit_meta(self, pools, gt, ids, comps):
+        X = np.concatenate([self._meta_features(pools[i], {k: v[i] for k, v in comps.items()}) for i in ids], axis=0)
+        y = np.concatenate(
+            [label_candidates(pools[i]["union"]["boxes"], pools[i]["union"]["labels"], gt[i]).numpy() for i in ids],
+            axis=0,
+        )
+        if len(np.unique(y)) < 2:
+            raise ValueError("support pool has no positive (or no negative) union candidates; cannot fit meta")
+        self.meta = fit_meta(X, y, model_type=self.config.meta_model, seed=self.config.seed)
+
+    def _record_fit(self, pools, gt, ids):
         fitted = lambda svms: sum(s is not None for s in svms) if svms is not None else None  # noqa: E731
         self.fit_info = {
             "n_images": len(ids),
@@ -290,7 +326,56 @@ class Cascade:
             "svm_classes_od": fitted(self.svms_od),
             "svm_classes_dino": fitted(self.svms_dino),
             "proto_classes": sum(p is not None for p in self.proto_od[0]) if self.proto_od else None,
+            "alpha": self.alpha,
         }
+
+    def _open_pool(self, rec: dict, margins: torch.Tensor) -> dict:
+        cfg = self.config
+        r = open_record(rec, margins, alpha=self.alpha, obj_power=cfg.objectness_power, multi_label=cfg.multi_label,
+                        use_falcon=cfg.use_falcon)
+        return {"size": r["size"], "union": build_union_pool(r, iou_thr=cfg.union_iou)}
+
+    def _fit_open(self, records: dict[int, dict], gt: dict[int, list], ids: list[int]):
+        cfg, C = self.config, self.num_classes
+        table = ProposalTable(records, ids, device=self.device)
+        samples = sample_support(table, gt, C)
+        kw = dict(dino_w=cfg.dino_w, svm_c=cfg.svm_c)
+        self.svms_od = fit_bank(table, samples, ids, "owl+dino", C, **kw)
+        if cfg.needs_flame_dino:
+            self.svms_dino = fit_bank(table, samples, ids, "dino", C, **kw)
+        self._build_scorers()
+
+        # Pools of the support images come from SVMs that never saw them, like those of new images.
+        if len(ids) >= 2:
+            oof = dict(inner_folds=cfg.inner_folds, seed=cfg.seed, **kw)
+            m_od, h_od = oof_margins(table, samples, ids, "owl+dino", C, **oof)
+            if cfg.alpha == "auto":
+                self.alpha, _ = select_alpha(records, m_od, gt, C, obj_power=cfg.objectness_power,
+                                             multi_label=cfg.multi_label)
+        else:
+            m_od = score_bank(table, self.svms_od, ids, "owl+dino", scorer=self._scorer_od)
+        pools = {i: self._open_pool(records[i], m_od[i]) for i in ids}
+
+        proto_kw = dict(dino_w=cfg.dino_w, max_neg_per_class=cfg.max_neg_per_class, iou_thr=cfg.proto_iou)
+        if cfg.needs_proto_od:
+            self.proto_od = fit_proto_neg(ids, pools, gt, "union", "owl+dino", C, **proto_kw)
+        if cfg.needs_proto_dino:
+            self.proto_dino = fit_proto_neg(ids, pools, gt, "union", "dino", C, **proto_kw)
+        if cfg.mode == "meta":
+            comps: dict[str, dict] = {}
+            if cfg.needs_flame_dino:
+                m_d, h_d = oof_margins(table, samples, ids, "dino", C, **oof)
+                for key, m, h in (("od", m_od, h_od), ("d", m_d, h_d)):
+                    comps[f"m_{key}"] = {i: pick(m[i], pools[i]["union"]) for i in ids}
+                    comps[f"h_{key}"] = {i: h[i][pools[i]["union"]["labels"]] for i in ids}
+            if cfg.needs_proto_od:
+                pkw = dict(inner_folds=cfg.inner_folds, sigma=cfg.sigma, neg_agg=cfg.neg_agg,
+                           top_k_neg=cfg.top_k_neg, seed=cfg.seed, **proto_kw)
+                comps["pd_od"], comps["pm_od"], comps["ph_od"] = nested_oof_proto_neg(
+                    ids, [], pools, gt, "union", "owl+dino", C, **pkw)
+                comps["pd_d"], comps["pm_d"], _ = nested_oof_proto_neg(ids, [], pools, gt, "union", "dino", C, **pkw)
+            self._fit_meta(pools, gt, ids, comps)
+        self._record_fit(pools, gt, ids)
         return self
 
     def _build_scorers(self):
@@ -312,15 +397,28 @@ class Cascade:
             has_svm_od=c["h_od"], has_svm_dino=c["h_d"], has_proto=c["ph_od"],
         )
 
-    def _components(self, pool_rec: dict) -> dict[str, torch.Tensor]:
+    def _open_components(self, rec: dict) -> tuple[dict, dict[str, torch.Tensor]]:
+        """Pool of one record labelled by adapted score, and its FLAME margins."""
+        table = ProposalTable({0: rec}, [0], device=self.device)
+        m = score_bank(table, self.svms_od, [0], "owl+dino", scorer=self._scorer_od)[0]
+        pool_rec = self._open_pool(rec, m)
+        u = pool_rec["union"]
+        c = {"m_od": pick(m, u), "h_od": has_svm(self.svms_od)[u["labels"]]}
+        if self.config.needs_flame_dino:
+            m = score_bank(table, self.svms_dino, [0], "dino", scorer=self._scorer_dino)[0]
+            c["m_d"], c["h_d"] = pick(m, u), has_svm(self.svms_dino)[u["labels"]]
+        return pool_rec, c
+
+    def _components(self, pool_rec: dict, c: dict[str, torch.Tensor] | None = None) -> dict[str, torch.Tensor]:
+        """Score components of a pool; FLAME margins already in ``c`` are kept."""
         cfg = self.config
         one = {0: pool_rec}
-        c: dict[str, torch.Tensor] = {}
-        if cfg.needs_flame_od:
+        c = {} if c is None else c
+        if cfg.needs_flame_od and "m_od" not in c:
             m, h = score_flame_svms(self.svms_od, [0], one, "union", "owl+dino", dino_w=cfg.dino_w,
                                     device=self.device, scorer=self._scorer_od)
             c["m_od"], c["h_od"] = m[0], h[0]
-        if cfg.needs_flame_dino:
+        if cfg.needs_flame_dino and "m_d" not in c:
             m, h = score_flame_svms(self.svms_dino, [0], one, "union", "dino", dino_w=cfg.dino_w,
                                     device=self.device, scorer=self._scorer_dino)
             c["m_d"], c["h_d"] = m[0], h[0]
@@ -338,20 +436,25 @@ class Cascade:
         cfg = self.config
         if not self.is_fitted:
             raise RuntimeError(f"Cascade(mode={cfg.mode!r}) is not fitted; call fit() / fit_records() or load()")
-        u = build_union_pool(rec, iou_thr=cfg.union_iou)
+        c, power = None, 1.0
+        if cfg.open_labels and cfg.mode != "zeroshot":
+            pool_rec, c = self._open_components(rec)
+            power = cfg.objectness_power
+        else:
+            pool_rec = {"size": rec["size"], "union": build_union_pool(rec, iou_thr=cfg.union_iou)}
+        u = pool_rec["union"]
         if len(u["boxes"]) == 0:
             return (*_empty_det(), u)
-        pool_rec = {"size": rec["size"], "union": u}
         if cfg.mode == "zeroshot":
             return u["boxes"], u["owl_zs"].float(), u["labels"], u
-        c = self._components(pool_rec)
+        c = self._components(pool_rec, c)
         if cfg.mode == "meta":
             scores = predict_meta(self.meta, self._meta_features(pool_rec, c))
         else:
             margin = c["m_od"]
             if cfg.mode == "flame+proto":
                 margin = torch.where(c["h_od"] > 0.5, margin, c["pm_od"])
-            scores = (u["logits_c"] + cfg.alpha * margin).sigmoid() * u["obj"].sigmoid()
+            scores = (u["logits_c"] + self.alpha * margin).sigmoid() * u["obj"].sigmoid().pow(power)
         return u["boxes"], scores, u["labels"], u
 
     def detect_record(
@@ -419,6 +522,7 @@ class Cascade:
             "proto_od": proto(self.proto_od),
             "proto_dino": proto(self.proto_dino),
             "meta": meta_state_dict(self.meta) if self.meta is not None else None,
+            "alpha": self.alpha,
             "fit_info": self.fit_info,
         }
 
@@ -432,9 +536,13 @@ class Cascade:
     def load(cls, path: str | Path, *, device: str = "cuda", allow_pickle: bool = False, extractor=None) -> "Cascade":
         """Load a checkpoint. GBDT meta models are pickled: pass ``allow_pickle=True`` for trusted files only."""
         state = torch.load(path, weights_only=True, map_location="cpu")
-        if state.get("format") != FORMAT_VERSION:
+        if state.get("format") not in (1, FORMAT_VERSION):
             raise ValueError(f"Unsupported cascade checkpoint format {state.get('format')!r} (expected {FORMAT_VERSION})")
+        if state["format"] == 1:  # fitted on zero-shot labels, before there was a choice
+            state["config"] = {**state["config"], "open_labels": False}
+            state["alpha"] = state["config"]["alpha"]
         cas = cls(CascadeConfig(**state["config"]), device=device, extractor=extractor)
+        cas.alpha = float(state["alpha"])
         cas.svms_od = state["svms_od"]
         cas.svms_dino = state["svms_dino"]
         cas.proto_od = (state["proto_od"]["pos"], state["proto_od"]["neg"]) if state["proto_od"] else None
