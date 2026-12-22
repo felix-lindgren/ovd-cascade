@@ -29,11 +29,13 @@ from torchvision.ops import batched_nms
 from .boxes import build_union_pool, label_candidates, semantic_ios_suppress
 from .flame_score import build_feature_block, fit_flame_svms, make_flame_scorer, nested_oof_flame, score_flame_svms
 from .meta import (
+    PRIOR_SETS,
     build_meta_base_features,
     build_meta_flame_proto_features,
     build_meta_full_features,
     build_meta_proto_features,
     fit_meta,
+    load_meta_prior,
     meta_from_state_dict,
     meta_state_dict,
     predict_meta,
@@ -55,6 +57,7 @@ MODES = ("zeroshot", "flame", "flame+proto", "meta")
 META_FEATURES = ("base", "proto", "flame", "flame+proto")
 FORMAT_VERSION = 2  # 1: zero-shot labels only
 FROZEN_ALPHA = 8.0
+PRIOR_MAX_IMAGES = 40  # the largest support meta_prior was measured on; little gain is left by then
 
 DEFAULT_FALCON = {
     "model_id": "600m",
@@ -94,6 +97,11 @@ class CascadeConfig:
     ``open_labels=False``). ``objectness_power``, ``multi_label`` (several classes per box; helps
     overlapping categories) and ``use_falcon`` only apply to open labels.
 
+    ``meta_prior`` adds candidates of other datasets (``prior_sets``) to the meta-reranker's training
+    rows, which a small support cannot teach alone. ``"auto"`` does so for up to 40 support images when
+    the settings that shape the features are the ones the prior was made with; ``True`` whenever the
+    features have the same columns; ``False`` never. Leave a dataset out of ``prior_sets`` to benchmark on it.
+
     ``extractor`` holds the extraction settings (OWLv2 size, DINO backbone and resolution, OWL top-k/NMS,
     Falcon kwargs). Scores are only valid on records extracted with the same settings.
     """
@@ -105,6 +113,8 @@ class CascadeConfig:
     open_labels: bool = True
     multi_label: bool = False
     use_falcon: bool = True
+    meta_prior: bool | str = "auto"
+    prior_sets: list[str] = field(default_factory=lambda: list(PRIOR_SETS))
     union_iou: float = 0.55
     dino_w: float = 0.25
     alpha: float | str = "auto"
@@ -134,6 +144,29 @@ class CascadeConfig:
             raise ValueError(f"neg_agg must be 'max', 'top5' or 'topk', got {self.neg_agg!r}")
         if isinstance(self.alpha, str) and self.alpha != "auto":
             raise ValueError(f"alpha must be a number or 'auto', got {self.alpha!r}")
+        self.prior_sets = list(self.prior_sets)
+        if self.meta_prior not in (True, False, "auto"):
+            raise ValueError(f"meta_prior must be True, False or 'auto', got {self.meta_prior!r}")
+        if set(self.prior_sets) - set(PRIOR_SETS):
+            raise ValueError(f"prior_sets must be among {PRIOR_SETS}, got {self.prior_sets!r}")
+        if self.meta_prior is True and not self._prior_columns_match:
+            raise ValueError("meta_prior=True needs mode='meta', meta_features='flame' and open_labels=True")
+
+    @property
+    def _prior_columns_match(self) -> bool:
+        return self.mode == "meta" and self.meta_features == "flame" and self.open_labels
+
+    def uses_prior(self, n_images: int) -> bool:
+        """Whether a fit on ``n_images`` support images adds the prior rows."""
+        if self.meta_prior != "auto":
+            return bool(self.meta_prior and self.prior_sets)
+        made_with, ex = _default_extractor(), self.extractor
+        return bool(
+            self._prior_columns_match and self.prior_sets and n_images <= PRIOR_MAX_IMAGES
+            and self.use_falcon and not self.multi_label
+            and (self.union_iou, self.dino_w, self.objectness_power, self.svm_c) == (0.55, 0.25, 0.5, 1.0)
+            and all(ex.get(k) == made_with[k] for k in made_with if k != "falcon")
+        )
 
     # Which fitted components the mode needs.
     @property
@@ -313,9 +346,10 @@ class Cascade:
             [label_candidates(pools[i]["union"]["boxes"], pools[i]["union"]["labels"], gt[i]).numpy() for i in ids],
             axis=0,
         )
-        if len(np.unique(y)) < 2:
+        prior = load_meta_prior(self.config.prior_sets) if self.config.uses_prior(len(ids)) else None
+        if prior is None and len(np.unique(y)) < 2:
             raise ValueError("support pool has no positive (or no negative) union candidates; cannot fit meta")
-        self.meta = fit_meta(X, y, model_type=self.config.meta_model, seed=self.config.seed)
+        self.meta = fit_meta(X, y, model_type=self.config.meta_model, seed=self.config.seed, prior=prior)
 
     def _record_fit(self, pools, gt, ids):
         fitted = lambda svms: sum(s is not None for s in svms) if svms is not None else None  # noqa: E731
@@ -327,6 +361,7 @@ class Cascade:
             "svm_classes_dino": fitted(self.svms_dino),
             "proto_classes": sum(p is not None for p in self.proto_od[0]) if self.proto_od else None,
             "alpha": self.alpha,
+            "meta_prior": list(self.config.prior_sets) if self.meta and self.config.uses_prior(len(ids)) else None,
         }
 
     def _open_pool(self, rec: dict, margins: torch.Tensor) -> dict:

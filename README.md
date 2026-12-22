@@ -38,6 +38,29 @@ Paired image bootstraps (difference +/- SE):
 - **Noise:** redrawing the random negatives moves mAP by 0.002-0.006 on average (up to 0.012). F1 uses the best threshold on the
   evaluated images for every row, and the default variant was picked after seeing these datasets.
 
+## Few support images (2026-12-22)
+
+With few images the meta-reranker has little to learn from, so by default it now also trains on candidates of other
+datasets (`meta_prior`, see the Python API). LogReg +FLAME with Falcon, mean of 5 random splits, each scored on the held-out
+half of the images; the scored dataset is always left out of the extra rows. **F1 at the threshold picked on the support images** / mAP:
+
+| support images | | 5 | 10 | 20 | 40 |
+|---|---|---|---|---|---|
+| **DIOR200** | FLAME | 0.246 / 0.132 | 0.262 / 0.145 | 0.307 / 0.159 | 0.409 / 0.252 |
+| | reranker, own images only | 0.239 / 0.106 | 0.342 / 0.194 | 0.488 / 0.221 | 0.590 / **0.277** |
+| | **+ other datasets (default)** | **0.426 / 0.193** | **0.494 / 0.214** | **0.508 / 0.230** | **0.621** / 0.273 |
+| **FLIR200** | FLAME | 0.592 / 0.376 | 0.681 / 0.375 | 0.728 / 0.380 | 0.767 / 0.389 |
+| | reranker, own images only | 0.767 / 0.293 | 0.788 / 0.362 | **0.807** / 0.376 | **0.818** / 0.382 |
+| | **+ other datasets (default)** | **0.786 / 0.388** | **0.801 / 0.389** | 0.803 / **0.393** | 0.811 / **0.395** |
+| **COCO100** | FLAME | 0.500 / 0.566 | 0.522 / 0.571 | 0.553 / 0.563 | 0.571 / 0.575 |
+| | reranker, own images only | 0.621 / 0.566 | 0.612 / 0.570 | 0.653 / 0.572 | 0.666 / 0.582 |
+| | **+ other datasets (default)** | **0.653 / 0.574** | **0.661 / 0.579** | **0.687 / 0.575** | **0.675 / 0.584** |
+
+- The gain over the target's own images is largest at 5-10 images (DIOR F1 +0.19 +/- 0.07 and +0.15 +/- 0.07) and mostly gone at 40,
+  which is where the default stops using the extra rows. More than 40 images were not measured.
+- The splits redraw the same 100-200 images per dataset, so the standard errors are too small, and each row learned from only two
+  other datasets.
+
 ## Earlier results with zero-shot labels (2026-12-20, RTX 5070 Ti, leak-free nested 5-fold CV)
 
 5-fold image-grouped CV (pooled out-of-fold, strictly leak-free inner-CV stacking) across 3 distinct modalities:
@@ -95,6 +118,14 @@ python scripts/run_flame_baseline.py --cache runs/flir200_features.pt --dets run
   --open-dets runs/flir200_open_dets.pt --out runs/flir200_library.json
 ```
 
+### 4. Low-shot curves and the shipped reranker rows
+```bash
+for d in dior200 flir200 coco100; do python scripts/run_lowshot_bench.py pools --cache runs/${d}_features.pt --pools runs/${d}_pools.pt; done   # GPU
+P="dior200=runs/dior200_pools.pt flir200=runs/flir200_pools.pt coco100=runs/coco100_pools.pt"
+python scripts/run_lowshot_bench.py prior --pools $P --out src/ovd_cascade/data/meta_prior.npz                                              # CPU
+python scripts/run_lowshot_bench.py eval --pools $P --out runs/lowshot.json                                                                 # CPU
+```
+
 ## Python API (fit / save / detect)
 `Cascade` wraps the pipeline behind one object: FLAME SVMs fitted on all support images, and the
 meta-reranker trained on leak-free inner-CV margins. With the default open labels, fitting mirrors one outer
@@ -118,6 +149,11 @@ boxes, scores, labels = cas.detect("frame.jpg", threshold=0.3)
 - **Labels:** `open_labels=True` (default) scores every class on the top 1000 class-agnostic proposals and picks
   labels afterwards; `False` keeps OWLv2's zero-shot label. `alpha="auto"` picks the FLAME weight by out-of-fold
   mAP on the support images. `multi_label=True` lets a box carry several classes; `use_falcon=False` drops Falcon boxes.
+- **Small supports:** with up to 40 support images the meta-reranker also trains on 4000 candidates from each of
+  DIOR200, FLIR200 and COCO100 that ship with the package (`meta_prior="auto"`; scores and box statistics only, no
+  images). It turns itself off when settings that shape the features differ from the defaults (extractor, `use_falcon`,
+  `multi_label`, ...). `meta_prior=False` disables it; `True` forces it. **When benchmarking on one of those datasets, leave it
+  out:** `prior_sets=["flir200", "coco100"]` for DIOR.
 - **Cached features:** `fit_records(records, gt_by_img, image_ids)` / `detect_records(records)` take the
   per-image records `extract_dataset_features` caches, so no re-extraction is needed.
 - **Post-processing:** `detect(..., threshold, top_k=100, nms=None, ios_power="auto")`; `auto` applies

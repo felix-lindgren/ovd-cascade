@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import torch
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -9,6 +11,9 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
 from .boxes import label_candidates
+
+PRIOR_FILE = Path(__file__).parent / "data" / "meta_prior.npz"
+PRIOR_SETS = ("dior200", "flir200", "coco100")
 
 
 def build_meta_base_features(rec: dict, union_key: str = "union") -> np.ndarray:
@@ -125,25 +130,62 @@ def build_meta_flame_proto_features(
     return np.concatenate([xf, extra], axis=1)
 
 
-def fit_meta(X: np.ndarray, y: np.ndarray, *, model_type: str = "logreg", seed: int = 0) -> dict:
-    """Fit a balanced ``logreg`` (standardized) or ``gbdt`` meta-reranker; returns ``{"type", "clf", "scaler"}``."""
+def load_meta_prior(sets=PRIOR_SETS) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Reranker training rows of other datasets, one ``(X, y)`` per name in ``sets``.
+
+    The 14 columns of :func:`build_meta_full_features` never mention a class, so what they say about a
+    good box carries over. Every set holds 4000 candidates (half of them correct) of images the FLAME
+    SVMs had not seen, from supports of 5, 10, 20 and 40 images (``scripts/run_lowshot_bench.py prior``).
+    """
+    unknown = [n for n in sets if n not in PRIOR_SETS]
+    if unknown:
+        raise ValueError(f"unknown prior sets {unknown}; available: {PRIOR_SETS}")
+    with np.load(PRIOR_FILE, allow_pickle=False) as z:
+        return [(z[f"{n}_X"], z[f"{n}_y"].astype(np.float32)) for n in sets]
+
+
+def _equal_weights(ys: list[np.ndarray]) -> np.ndarray:
+    """Row weights that give every part the same total and balance the classes within each part; mean 1."""
+    w = []
+    for y in ys:
+        pos = y > 0
+        if pos.any() and not pos.all():
+            w.append(np.where(pos, 0.5 / max(pos.sum(), 1), 0.5 / max((~pos).sum(), 1)))
+        else:
+            w.append(np.full(len(y), 1.0 / max(len(y), 1)))
+    w = np.concatenate(w)
+    return w * (len(w) / w.sum())
+
+
+def fit_meta(X: np.ndarray, y: np.ndarray, *, model_type: str = "logreg", seed: int = 0,
+             prior: list[tuple[np.ndarray, np.ndarray]] | None = None) -> dict:
+    """Fit a balanced ``logreg`` (standardized) or ``gbdt`` meta-reranker; returns ``{"type", "clf", "scaler"}``.
+
+    ``prior`` adds ``(X, y)`` rows of other datasets (see :func:`load_meta_prior`). The support and each
+    prior dataset then weigh the same in total, whatever their number of rows.
+    """
+    if model_type not in ("logreg", "gbdt"):
+        raise ValueError(f"Unknown model_type: {model_type!r}")
+    weight, balance = None, "balanced"
+    if prior:
+        parts = [*prior, (X, y)]
+        weight, balance = _equal_weights([t for _, t in parts]), None
+        X, y = np.concatenate([x for x, _ in parts]), np.concatenate([t for _, t in parts])
     if model_type == "gbdt":
         clf = HistGradientBoostingClassifier(
             max_depth=4,
             max_iter=150,
             learning_rate=0.05,
             l2_regularization=1.0,
-            class_weight="balanced",
+            class_weight=balance,
             random_state=seed,
         )
-        clf.fit(X, y)
+        clf.fit(X, y, sample_weight=weight)
         return {"type": "gbdt", "clf": clf, "scaler": None}
-    if model_type == "logreg":
-        scaler = StandardScaler().fit(X)
-        clf = LogisticRegression(C=0.5, max_iter=500, class_weight="balanced")
-        clf.fit(scaler.transform(X), y)
-        return {"type": "logreg", "clf": clf, "scaler": scaler}
-    raise ValueError(f"Unknown model_type: {model_type!r}")
+    scaler = StandardScaler().fit(X, sample_weight=weight)
+    clf = LogisticRegression(C=0.5, max_iter=500, class_weight=balance)
+    clf.fit(scaler.transform(X), y, sample_weight=weight)
+    return {"type": "logreg", "clf": clf, "scaler": scaler}
 
 
 def predict_meta(meta: dict, X: np.ndarray) -> torch.Tensor:
